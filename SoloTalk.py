@@ -2,20 +2,17 @@
 # -*- coding: utf-8 -*-
 
 """
-SoloTalk 2.4 — 单机版听说模考编辑器
-依赖安装：pip install PyQt5 pyttsx3 sounddevice vosk python-vlc numpy fastembed edge-tts
+SoloTalk 2.8 — 单机版听说模考编辑器
+依赖安装：pip install PyQt5 pyttsx3 sounddevice vosk mpv numpy fastembed edge-tts
 （edge-tts 为高质量神经语音，需联网；未安装或断网时自动回退系统 SAPI5 语音）
 所有控制台输出（print / 异常栈 / 崩溃栈）都会同步写入 _solo_diag.log（打包后写用户主目录），方便无控制台环境排查。
 
-Vosk 英语模型请下载并解压到本脚本同级目录，或修改 MODEL_PATH 变量。
-bge-small-en-v1.5 模型：
-  方法A - 手动下载：
-      $env:HF_ENDPOINT="https://hf-mirror.com"
-hf download Xenova/bge-small-en-v1.5 --local-dir "脚本同级目录/bge-small-en-v1.5"
-      额外步骤：将 onnx/model.onnx 复制一份为 model_optimized.onnx 放到根目录
-               （fastembed 需要此文件名，程序启动时会自动尝试复制）
-    方法B - 自动下载（不知道，没试过，可能不行）：
-      pip install fastembed 后首次运行会自动从 HuggingFace 下载。
+运行组件（不随安装包分发，首次启动按需下载，可在「更多 → 模型检查」里查看/改目录/重装）：
+  · Vosk 语音模型（约 39MB）  ：https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+  · BGE 语义模型（约 133MB）  ：https://hf-mirror.com/Xenova/bge-small-en-v1.5
+  · mpv 播放组件（约 115MB）  ：https://github.com/zhongfly/mpv-winbuild/releases（mpv-dev-x86_64 通用版）
+                               ❗只取通用版：x86_64-v3 需要 AVX2，老 CPU 加载即 0xC000001D 崩溃
+均下载到「模型存放根目录」（默认程序同级，可改），已下载部分支持断点续传与失败重试。
 
 如不使用此功能（或模型目录不存在），Part B 将回退到 Jaccard 相似度，Part C 回退到关键词匹配，不影响基本使用。
 """
@@ -27,6 +24,8 @@ import re
 import hashlib
 import weakref
 import zipfile
+import shutil
+import subprocess
 import tempfile
 import wave
 import datetime
@@ -35,10 +34,12 @@ import threading
 import ctypes
 from pathlib import Path
 import urllib.request
-# 确保 VLC 可被找到（双击运行时工作目录可能不在脚本同级）
+import urllib.parse
+# 确保 mpv（libmpv-2.dll）可被找到（双击运行时工作目录可能不在脚本同级）
 # 打包后支持 one-folder 与 one-file 两种模式：
-#  - one-folder：exe 与 VLC/ 并排，取 exe 所在目录
-#  - one-file：PyInstaller 解压到临时 _MEIPASS，VLC/ 被一并发到该目录
+#  - one-folder：exe 与 mpv_dll/ 并排，取 exe 所在目录
+#  - one-file：PyInstaller 解压到临时 _MEIPASS，mpv_dll/ 被一并发到该目录
+# 具体 dll 定位在下方 _init_mpv_backend() 里完成（必须在 `import mpv` 之前）。
 if getattr(sys, "frozen", False):
     _BASE_DIR = os.path.dirname(sys.executable)        # one-folder
     if hasattr(sys, "_MEIPASS"):                        # one-file
@@ -50,21 +51,13 @@ if getattr(sys, "frozen", False):
 else:
     _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _SCRIPT_DIR = _BASE_DIR
-_VLC_DIR = os.path.join(_BASE_DIR, "VLC")
 _INTERNAL_DIR = os.path.join(_BASE_DIR, "_internal")  # PyInstaller one-folder 数据目录
-# PyInstaller 6.x 可能把数据文件放到 _internal/ 下，而不是 exe 同级
-if os.path.isdir(_INTERNAL_DIR) and not os.path.isdir(_VLC_DIR):
-    _VLC_DIR = os.path.join(_INTERNAL_DIR, "VLC")
 
 # ===== DLL 搜索路径（必须在任何第三方 import 之前注册）=====
 # ===== 模块级 DLL 目录 cookie（防止 os.add_dll_directory 被 GC 移除）=====
 _dll_dir_cookies = []
 
 if sys.platform == "win32":
-    try:
-        ctypes.windll.kernel32.AddDllDirectory(_VLC_DIR)
-    except Exception:
-        pass
     try:
         ctypes.windll.kernel32.AddDllDirectory(_SCRIPT_DIR)
     except Exception:
@@ -89,6 +82,209 @@ if sys.platform == "win32":
                 except Exception as e:
                     pass
 
+# ══════════════ onnxruntime 必须最先加载（CRT 顺序铁律）══════════════
+# ❗11-14 实测：只要 PyQt5 / libmpv / sounddevice 任一 DLL 先加载，
+#   onnxruntime_pybind11_state 就会抛「DLL 初始化例程失败」(1114)。
+#   所以 ORT 必须在任何第三方 DLL 之前 import：放在 AddDllDirectory 之后、
+#   启动画面(Qt)之前。PyInstaller runtime hook 已把 ORT DLL 目录加入搜索路径。
+#   fastembed 延后到 _get_bge_model() 才导入（那时 ORT 已在 sys.modules，安全）；
+#   vosk 同样延后，实测运行时加载无冲突。
+_ORT_VERSION = "—"
+_ORT_IMPORT_ERROR = None
+try:
+    import onnxruntime as _ort_boot
+    _ORT_VERSION = _ort_boot.__version__
+except Exception as _e:
+    _ORT_IMPORT_ERROR = str(_e)
+
+# ══════════════ 启动画面（11-14 提速；同日按用户反馈重做视觉）══════════════
+# 双击 exe 到主窗口出现之前，模块顶层还要加载 Qt / mpv 等一大批 DLL，
+# 在机械硬盘上能到数秒，用户会以为程序没启动。这里在 ORT 之后、
+# 其它重型第三方 import 之前建 QApplication 并显示一张纯绘制的启动卡，
+# 后续用 _boot_tick() 逐段刷新状态，窗口出现后 finish()。
+# ❗必须放在上面 AddDllDirectory 之后：打包版 Qt5*.dll 在 _internal/，提前导入会加载失败。
+# ❗本函数在模块顶层（约 176 行）就会被调用，此时后面的 _resolve_resource_file() /
+#   _svg_pixmap() / D_* 配色常量都还没定义 —— 只能自己拼路径找 xixi.ico、
+#   颜色一律写字面量，不许引用后面定义的任何名字。
+# 环境变量 SOLOTALK_NO_SPLASH=1 可一键关掉（出问题时的快速回退开关）。
+_BOOT_SPLASH = None
+_BOOT_APP = None
+
+
+def _boot_icon(size):
+    """取真·软件图标 xixi.ico（多尺寸 ICO，QIcon 会自动挑最合适的那一档）。
+
+    启动画面执行得太早，不能用后面才定义的 _resolve_resource_file()；
+    _BASE_DIR / _INTERNAL_DIR / _SCRIPT_DIR 在文件开头就算好了，直接用。
+    """
+    try:
+        from PyQt5.QtGui import QIcon
+        for base in (_BASE_DIR, _INTERNAL_DIR, _SCRIPT_DIR, os.getcwd()):
+            p = os.path.join(base, "xixi.ico")
+            if os.path.isfile(p):
+                pm = QIcon(p).pixmap(size, size)
+                if not pm.isNull():
+                    return pm
+    except Exception:
+        pass
+    return None
+
+
+def _boot_bg_pixmap(w, h):
+    """启动卡虚化背景（12-11 用户要求：apple 梗图当背景 + 虚化）。
+
+    ❗11-14 启动提速：模糊 / 白纱全部在 tools/make_splash_bg.py 里离线烘焙成
+      440×230 静态 JPG，这里只加载一次图片，运行时绝不做高斯模糊。
+    图片随 material/ 目录由 SoloTalk.spec 打进包，源码运行时也在同级 material/。
+    找不到素材就返回 None，调用方回退到原来的纯浅蓝渐变，启动绝不会因此失败。
+    """
+    try:
+        from PyQt5.QtGui import QPixmap
+        from PyQt5.QtCore import Qt
+        for base in (_BASE_DIR, _INTERNAL_DIR, _SCRIPT_DIR, os.getcwd()):
+            for rel in (os.path.join("material", "splash_bg.jpg"),
+                        "splash_bg.jpg"):
+                p = os.path.join(base, rel)
+                if os.path.isfile(p):
+                    pm = QPixmap(p)
+                    if not pm.isNull():
+                        return pm.scaled(w, h, Qt.IgnoreAspectRatio,
+                                         Qt.SmoothTransformation)
+    except Exception:
+        pass
+    return None
+
+
+def _boot_init():
+    global _BOOT_SPLASH, _BOOT_APP
+    if os.environ.get("SOLOTALK_NO_SPLASH") == "1":
+        return
+    try:
+        from PyQt5.QtWidgets import QApplication, QSplashScreen
+        from PyQt5.QtGui import (QPixmap, QPainter, QColor, QFont,
+                                 QLinearGradient, QBrush, QPen, QBitmap,
+                                 QPainterPath)
+        from PyQt5.QtCore import Qt
+        app = QApplication.instance() or QApplication(sys.argv)
+        _BOOT_APP = app
+        w, h, r = 440, 230, 18
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            # 圆角整体：与首页 / Fluent 弹窗同源的浅蓝渐变 + 细描边
+            bg = QPainterPath()
+            bg.addRoundedRect(0.5, 0.5, w - 1, h - 1, r, r)
+            # 12-11 用户要求：apple 梗图虚化后当启动卡背景。
+            # ❗模糊/白纱已离线烘焙成 440×230 JPG，这里只加载一次图片，
+            #   运行时绝不做高斯模糊（守住 11-14 的启动提速）。
+            _bg_pm = _boot_bg_pixmap(w, h)
+            p.save()
+            p.setClipPath(bg)
+            if _bg_pm is not None:
+                p.drawPixmap(0, 0, _bg_pm)
+            else:
+                # 素材缺失时退回原来的纯浅蓝渐变
+                g = QLinearGradient(0, 0, 0, h)
+                g.setColorAt(0.0, QColor("#F7FBFF"))
+                g.setColorAt(1.0, QColor("#E6F4FC"))
+                p.fillPath(bg, QBrush(g))
+            p.restore()
+            p.setPen(QPen(QColor("#D6E8F5"), 1))
+            p.drawPath(bg)
+            # 顶部 5px 主色带，裁在圆角内（别画出方角）
+            p.save()
+            p.setClipPath(bg)
+            p.fillRect(0, 0, w, 5, QColor("#66CCFF"))
+            p.restore()
+            # 图标白卡：与全局卡片同一套（白底 + #E3ECF3 描边 + 大圆角）
+            card = QPainterPath()
+            card.addRoundedRect(36, 56, 78, 78, 18, 18)
+            p.fillPath(card, QBrush(QColor("#FFFFFF")))
+            p.setPen(QPen(QColor("#E3ECF3"), 1))
+            p.drawPath(card)
+            ico = _boot_icon(60)
+            if ico is not None:
+                p.drawPixmap(45, 65, ico)
+            else:
+                # 极少数机器读不了 ICO 时的兜底：单色线性文档，不再是实心蓝方块
+                p.setPen(QPen(QColor("#0A9BE0"), 2))
+                p.drawRoundedRect(58, 72, 34, 46, 6, 6)
+                p.drawLine(66, 88, 84, 88)
+                p.drawLine(66, 98, 84, 98)
+                p.drawLine(66, 108, 78, 108)
+            # 标题 / 副标题
+            f = QFont("Microsoft YaHei UI", 20)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor("#1F4E6E"))
+            p.drawText(132, 90, "SoloTalk")
+            p.setFont(QFont("Microsoft YaHei UI", 10))
+            p.setPen(QColor("#5B7B92"))
+            p.drawText(134, 116, "单机版英语听说模考编辑器 · 断网可用")
+            # 状态文字区上沿细线（文字由 _boot_tick → showMessage 画在下方）
+            p.setPen(QPen(QColor("#DCEAF5"), 1))
+            p.drawLine(36, 160, w - 36, 160)
+        finally:
+            p.end()
+        sp = QSplashScreen(pm)
+        # ❗不要置顶：首次启动若缺组件会弹 ModelSetupDialog 下载向导，
+        #   置顶的启动画面会把它整个盖住，用户会以为程序卡死。
+        # 圆角窗口：用 QBitmap 做 mask，四角真正透明而不是画出方角
+        mask = QBitmap(w, h)
+        mask.fill(Qt.color0)
+        mp = QPainter(mask)
+        try:
+            mp.setRenderHint(QPainter.Antialiasing, True)
+            mp.setBrush(Qt.color1)
+            mp.setPen(Qt.NoPen)
+            mp.drawRoundedRect(0, 0, w, h, r, r)
+        finally:
+            mp.end()
+        sp.setMask(mask)
+        sp.setFont(QFont("Microsoft YaHei UI", 10))
+        sp.show()
+        _BOOT_SPLASH = sp
+        _boot_tick("正在启动 SoloTalk …")
+    except Exception:
+        # 启动画面只是体验优化，失败绝不能挡住程序启动
+        _BOOT_SPLASH = None
+
+
+def _boot_tick(text):
+    sp = _BOOT_SPLASH
+    if sp is None or _BOOT_APP is None:
+        return
+    try:
+        from PyQt5.QtGui import QFont
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QLabel
+        # ❗11-14 用户反馈「正在打开主界面…太靠下了」：QSplashScreen.showMessage
+        #   只能 AlignBottom 贴底（离底边 0px）。改用子 QLabel 固定距底 48px，
+        #   落在启动卡的下部留白里，不再顶着窗口边框。
+        lb = getattr(sp, "_status_label", None)
+        if lb is None:
+            lb = QLabel(sp)
+            lb.setAlignment(Qt.AlignHCenter)
+            lb.setStyleSheet("background:transparent; color:#2B7FB8;")
+            lb.setFont(QFont("Microsoft YaHei UI", 9))
+            sp._status_label = lb
+        lb.setText(text)
+        lb.adjustSize()
+        lb.move(max(0, (sp.width() - lb.width()) // 2), sp.height() - 48)
+        lb.show()
+        lb.raise_()
+        _BOOT_APP.processEvents()
+    except Exception:
+        pass
+
+
+# ❗只在真正运行时才显示；`import SoloTalk` 做检查/测试时不建 QApplication。
+if __name__ == "__main__":
+    _boot_init()
+
+
 def _pick_log_path():
     """决定 _solo_diag.log 的位置：
     - 源码运行：脚本同级目录
@@ -105,11 +301,50 @@ def _pick_log_path():
         return os.path.join(os.path.expanduser("~"), "_solo_diag.log")
 
 
+def _trim_log_file(path, keep_bytes=512 * 1024):
+    """启动时把日志裁到保留最后 keep_bytes 字节，避免无限增长。
+    只在文件明显超限时才动（找到换行边界再截，避免撕出半行）。"""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= keep_bytes:
+            return 0
+        with open(path, "rb") as f:
+            f.seek(-keep_bytes, os.SEEK_END)
+            tail = f.read()
+        i = tail.find(b"\n")
+        if i < 0:
+            return 0
+        with open(path, "wb") as f:
+            f.write("[日志已截断，仅保留最近内容]\n".encode("utf-8"))
+            f.write(tail[i + 1:])
+        return 1
+    except Exception:
+        return 0
+
+
 # 日志路径：开发时脚本同级；打包后 exe 同级（不可写则回退用户主目录）
 _diag_project_log = _pick_log_path()
+# 原生崩溃栈（faulthandler 的多线程 C 栈 dump）单独放一个文件。
+# ⚠️ 2026-10-17 实测：混在主日志里时，这些 dump 占了 58% 的行数（5768 行里 3358 行），
+#    把真正有用的信息全淹了 → 分流。主日志只在启动/退出各留一行摘要。
+_diag_native_log = os.path.splitext(_diag_project_log)[0] + "_native.log"
+_trim_log_file(_diag_project_log)
 
 # ---------- 控制台输出全量落盘：所有 print() 同时写入控制台和 _solo_diag.log ----------
 # windowed 模式（无控制台，sys.stdout 为 None）下只写日志，控制台部分自动跳过。
+# 行格式：`HH:MM:SS  类别   内容`
+#   · 日期只在启动分隔块里出现一次，行首不再重复（省 31 字符/行的噪音）
+#   · 类别自动取行首的 [XXX] 标签（MPV/UPDATE/FONT/ICON/UI/MORE/EXCEPTION…），
+#     取不到就按 stdout/stderr 记为「信息」/「错误」——不用统一的 OUT/STDERR
+import re as _re
+
+_CAT_ZH = {
+    "MPV": "播放", "UPDATE": "更新", "FONT": "字体", "ICON": "图标", "UI": "界面",
+    "MORE": "更多", "EXCEPTION": "异常", "OUT": "信息", "STDERR": "错误",
+    "Vosk": "语音", "BGE": "语义", "TTS": "语音", "SPECIAL": "专项", "EVAL": "批改",
+    "PART": "考试", "NAV": "导航", "PKG": "题库", "REC": "录音",
+}
+
+
 class _ConsoleTee:
     """替换 sys.stdout/stderr：保留原控制台输出，同时把每一行写入日志文件。"""
 
@@ -152,11 +387,28 @@ class _ConsoleTee:
     def _flush_line(self, line):
         if not line:
             return
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        tag = "STDERR" if self._is_error else "OUT"
+        line = line.rstrip("\r")
+        if not line:
+            return
+        # 纯装饰线（分隔块）原样写，不加时间戳/类别，保住视觉分块
+        if len(line) >= 16 and not line.strip("═=-─━"):
+            try:
+                with open(self._log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+            return
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        cat = None
+        m = _re.match(r"^\[([A-Za-z]{2,10})\]\s*", line)
+        if m and m.group(1).upper() in _CAT_ZH:
+            cat = _CAT_ZH[m.group(1).upper()]
+            line = line[m.end():]
+        if cat is None:
+            cat = "错误" if self._is_error else "信息"
         try:
             with open(self._log_path, "a", encoding="utf-8") as f:
-                f.write(f"[{ts}][{tag}] {line}\n")
+                f.write(f"{ts}  {cat:<4s}  {line}\n")
         except Exception:
             pass
 
@@ -209,27 +461,20 @@ def _log_exception(exc_type, exc_value, exc_tb):
 
 sys.excepthook = _log_exception
 
-# faulthandler：捕获 C 层崩溃（如 VLC 原生库段错误/访问冲突）。
-# 崩溃时把各线程的 Python 调用栈 dump 到日志文件，Python 异常钩子抓不到的
-# 底层崩溃靠它留痕。
+# faulthandler：捕获 C 层崩溃（如 mpv 原生库段错误/访问冲突）。
+# ⚠️ 输出到**独立的 _solo_native.log**，不要写进主日志——否则一整页线程栈会把
+#    有效信息淹掉（见上方 _diag_native_log 的说明）。
 try:
     import faulthandler
-    _fh_path = (os.path.join(os.path.expanduser("~"), "_solo_diag.log")
-                if getattr(sys, "frozen", False)
-                else os.path.join(_SCRIPT_DIR, "_solo_diag.log"))
-    _fh_file = open(_fh_path, "a", encoding="utf-8", buffering=1)
+    _fh_file = open(_diag_native_log, "a", encoding="utf-8", buffering=1)
     faulthandler.enable(file=_fh_file, all_threads=True)
+    # 只在「上次崩过、留了残渣」时才提示；空文件不刷一行没用的日志
+    _native_leftover = os.path.getsize(_diag_native_log)
 except Exception:
-    pass
-print(f"=== SoloTalk startup ===")
-print(f"log_path={_diag_project_log}")
-print(f"frozen={getattr(sys, 'frozen', False)}")
-print(f"executable={sys.executable}")
-print(f"_BASE_DIR={_BASE_DIR}")
-print(f"_INTERNAL_DIR={_INTERNAL_DIR}")
-print(f"_INTERNAL_DIR exists={os.path.isdir(_INTERNAL_DIR)}")
-if os.path.isdir(_INTERNAL_DIR):
-    print(f"_INTERNAL_DIR children (first 30): {sorted(os.listdir(_INTERNAL_DIR))[:30]}")
+    _native_leftover = 0
+print(f"启动 SoloTalk | frozen={getattr(sys, 'frozen', False)} | {sys.executable}")
+print(f"目录 _BASE_DIR={_BASE_DIR} | _INTERNAL_DIR={_INTERNAL_DIR}"
+      f"{' (存在)' if os.path.isdir(_INTERNAL_DIR) else ' (不存在)'}")
 # onnxruntime DLL 预加载由 pyi_rth_aaaa_preload_ort.py (runtime hook) 完成
 # — 必须在任何 Python import 之前执行，否则 CRT 版本冲突导致 error 1114
 
@@ -262,6 +507,7 @@ def _resolve_resource_file(name):
 _FONT_FILES = {
     "regular": "fonts/HarmonyOS_Sans_SC_Regular.ttf",
     "medium":  "fonts/HarmonyOS_Sans_SC_Medium.ttf",
+    "comic":   "fonts/Comic-Sans-MS-Regular-2.ttf",   # 245KB，随包内嵌
 }
 _FONT_FALLBACK = ["Segoe UI", "Microsoft YaHei", "PingFang SC"]
 
@@ -269,32 +515,177 @@ _FONT_FALLBACK = ["Segoe UI", "Microsoft YaHei", "PingFang SC"]
 # 只有内嵌鸿蒙用这个哨兵 key —— 不用 None，否则"用户显式选了鸿蒙"和"用户没设置过"
 # 在 JSON 里都是 null，没法区分。
 EMBEDDED_FONT_KEY = "__embedded_harmonyos__"
-DEFAULT_FONT_CHOICE = "Microsoft YaHei UI"      # 默认界面字体（用户指定）
+COMIC_FONT_KEY = "__embedded_comic__"
+DEFAULT_FONT_CHOICE = COMIC_FONT_KEY            # 默认界面字体：随包内嵌的 Comic Sans MS（用户 11-14 指定）
 
 FONT_CHOICES = [
-    ("微软雅黑 UI", "Microsoft YaHei UI"),        # 默认
-    ("鸿蒙 HarmonyOS Sans SC", EMBEDDED_FONT_KEY),  # 随包内嵌（免费可商用）
+    ("微软雅黑 UI", "Microsoft YaHei UI"),          # 系统字体备选
+    ("鸿蒙 HarmonyOS Sans SC", EMBEDDED_FONT_KEY),  # 可选下载（不随安装包分发）
+    ("Comic Sans MS", COMIC_FONT_KEY),              # 默认：随包内嵌（用户 11-14 指定）
     ("楷体", "楷体"),
     ("思源黑体 Noto Sans SC", "Noto Sans SC"),
     ("系统默认 Segoe UI", "Segoe UI"),
 ]
 SETTINGS_FONT_KEY = "ui_font"
 
-_UI_FONT = {"regular": None, "medium": None, "choice": None}   # 装填 Qt 里注册出的族名
+_UI_FONT = {"regular": None, "medium": None, "comic": None, "choice": None}
 
 # 用 _bind_font() 登记过的控件：用户切换字体时统一刷新（弱引用，避免拦住控件回收）
 _FONT_BOUND = []
 
 
+# ---------- 鸿蒙字体：可选下载（不随安装包分发，省约 16MB） ----------
+# 源：ClassIsland/ClassIsland 仓库 Assets/Fonts（含 LICENSE.txt，免费可商用）。
+# 多源重试沿用组件下载的 _download_with_retry；全失败时设置页还有「本地导入」兜底。
+_FONT_RAW = ("https://raw.githubusercontent.com/ClassIsland/ClassIsland/master/"
+             "ClassIsland/Assets/Fonts/")
+_FONT_CDN = ("https://cdn.jsdelivr.net/gh/ClassIsland/ClassIsland@master/"
+             "ClassIsland/Assets/Fonts/")
+_FONT_CDN2 = _FONT_CDN.replace("cdn.jsdelivr.net", "fastly.jsdelivr.net")
+_FONT_SOURCES = {
+    key: [base + name for base in (_FONT_RAW, _FONT_CDN, _FONT_CDN2)]
+    for key, name in (("regular", "HarmonyOS_Sans_SC_Regular.ttf"),
+                      ("medium", "HarmonyOS_Sans_SC_Medium.ttf"))
+}
+
+
+def font_user_dir():
+    """下载/导入字体的落点：可写数据根下的 fonts/。"""
+    return os.path.join(_DATA_DIR, "fonts")
+
+
+def _font_file_path(key):
+    """字体文件定位：先随包资源（源码目录 / _internal），再用户数据根（下载/导入的）。"""
+    rel = _FONT_FILES.get(key)
+    if not rel:
+        return None
+    p = _resolve_resource_file(rel)
+    if p:
+        return p
+    p = os.path.join(font_user_dir(), os.path.basename(rel))
+    return p if os.path.isfile(p) else None
+
+
+def harmonyos_font_installed():
+    return bool(_font_file_path("regular") and _font_file_path("medium"))
+
+
+def _font_dl_progress(key):
+    """字体下载进度回调：阶段提示全打，字节进度每 10% 打一次。
+
+    _http_download 每 256KB 回调一次，逐块 print 会把控制台刷爆；
+    done<0 表示「第 N 次尝试 · 某源」这类阶段信息，必须全打，卡住时能看出卡在哪。
+    """
+    last = [-1]
+
+    def cb(done, total, label=""):
+        try:
+            if done is None or done < 0:
+                print(f"[FONT] {label or key}")
+                return
+            if not total or total <= 0:
+                return
+            step = int(done * 10 / total)
+            if step != last[0] and step < 10:
+                last[0] = step
+                print(f"[FONT] {key} 下载中 {done / 1048576:.1f} / "
+                      f"{total / 1048576:.1f} MB（{int(done * 100 / total)}%）")
+        except Exception:
+            pass
+
+    return cb
+
+
+def install_harmonyos_fonts(progress=None, cancel=None):
+    """下载 Regular + Medium 到 font_user_dir()，然后重新注册。返回 (ok, 说明)。
+
+    可在工作线程调用：progress 只回字符串，不碰任何 UI。
+    ❗11-14：全程打 [FONT] 日志（源、每次尝试、百分比、耗时、注册结果），
+    点「下载鸿蒙字体」后控制台能直接看出卡在哪个源 / 哪一步。
+    """
+    d = font_user_dir()
+    print(f"[FONT] 开始按需安装鸿蒙字体，落点: {d}")
+
+    def _notify(msg):
+        if progress:
+            try:
+                progress(msg)
+            except Exception:
+                pass
+
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception as e:
+        print(f"[FONT] 无法创建字体目录: {e}")
+        return False, f"无法创建字体目录：{e}"
+    for key in ("regular", "medium"):
+        dest = os.path.join(d, os.path.basename(_FONT_FILES[key]))
+        if os.path.isfile(dest) and os.path.getsize(dest) > 1024 * 1024:
+            print(f"[FONT] {key} 已存在（{os.path.getsize(dest)} B），跳过下载")
+            continue
+        print(f"[FONT] {key}: 开始下载 → {dest}")
+        print(f"[FONT] {key} 候选源: " + " → ".join(_host_of(u) for u in _FONT_SOURCES[key]))
+        _notify(f"{key} 开始下载")
+        t0 = time.time()
+        ok, err = _download_with_retry(
+            _FONT_SOURCES[key], dest, progress=_font_dl_progress(key), cancel=cancel,
+            attempts=2, label=f"鸿蒙字体 {key}", pick=False)
+        if not ok:
+            print(f"[FONT] {key} 下载失败（耗时 {time.time() - t0:.1f}s）: {err}")
+            _notify(f"{key} 下载失败")
+            return False, f"{key} 下载失败：{err}；可改用「本地导入」"
+        sz = os.path.getsize(dest) if os.path.isfile(dest) else 0
+        print(f"[FONT] {key}: 下载完成 {sz} B / 耗时 {time.time() - t0:.1f}s")
+        _notify(f"{key} 下载完成")
+    _load_app_fonts()
+    print(f"[FONT] 重新注册字体: regular={_UI_FONT.get('regular')} "
+          f"medium={_UI_FONT.get('medium')}")
+    if not _UI_FONT.get("regular"):
+        msg = "文件已下载但注册失败，重启程序再试"
+        print(f"[FONT] {msg}")
+        return False, msg
+    msg = "鸿蒙字体已安装，在上方字体下拉里选择即可"
+    print(f"[FONT] {msg}")
+    return True, msg
+
+
+def import_local_fonts(paths):
+    """本地导入兜底：按文件名里的 Regular / Medium 归类，复制到 font_user_dir()。"""
+    d = font_user_dir()
+    print(f"[FONT] 本地导入 → {d}")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception as e:
+        print(f"[FONT] 无法创建字体目录: {e}")
+        return False, f"无法创建字体目录：{e}"
+    n = 0
+    for src in paths or []:
+        low = os.path.basename(src).lower()
+        key = "medium" if "medium" in low else "regular"
+        try:
+            dst = os.path.join(d, os.path.basename(_FONT_FILES[key]))
+            shutil.copy2(src, dst)
+            print(f"[FONT] 已导入 {src} → {dst}（{key}）")
+            n += 1
+        except Exception as e:
+            print(f"[FONT] 复制失败: {e}")
+            return False, f"复制失败：{e}"
+    if not n:
+        return False, "没有选择文件"
+    _load_app_fonts()
+    print(f"[FONT] 本地导入完成，共 {n} 个文件")
+    return True, f"已导入 {n} 个字体文件，重新在下拉里选择即可"
+
+
 def _load_app_fonts():
-    """把内嵌的鸿蒙字体注册进 QFontDatabase（必须在 QApplication 之后调用）。
+    """把内嵌 / 已下载的字体注册进 QFontDatabase（必须在 QApplication 之后调用）。
 
     结果写进模块级 `_UI_FONT`：`{"regular": 族名或 None, "medium": 族名或 None}`，
     None 表示文件没找到/加载失败，此时调用方要用 `_FONT_FALLBACK`。
     """
     for key, rel in _FONT_FILES.items():
         try:
-            p = _resolve_resource_file(rel)
+            p = _font_file_path(key)
             if not p:
                 print(f"[FONT] 未找到字体文件，跳过: {rel}")
                 continue
@@ -320,8 +711,11 @@ def _available_font_choices():
     out = []
     for label, key in FONT_CHOICES:
         if key == EMBEDDED_FONT_KEY:
-            # 内嵌鸿蒙没加载成功就不列出来，免得选了没反应
+            # 鸿蒙未下载/未加载成功就不列出来，免得选了没反应
             if _UI_FONT.get("regular"):
+                out.append((label, key))
+        elif key == COMIC_FONT_KEY:
+            if _UI_FONT.get("comic"):
                 out.append((label, key))
         elif key in installed:
             out.append((label, key))
@@ -341,6 +735,8 @@ def _ui_font(size_px, medium=False, bold=False):
     fam_regular = _UI_FONT.get("regular")
     if chosen == EMBEDDED_FONT_KEY:
         chosen = None          # 哨兵 → 走内嵌鸿蒙那条分支
+    elif chosen == COMIC_FONT_KEY:
+        chosen = _UI_FONT.get("comic") or None
 
     if chosen:
         f.setFamilies([chosen] + [x for x in _FONT_FALLBACK if x != chosen])
@@ -440,7 +836,8 @@ def _set_ui_font_choice(family):
     app.setFont(_ui_font(12))
     _refresh_bound_fonts()
     n = _repolish_all(app)
-    _shown = "鸿蒙 HarmonyOS Sans SC" if family in (None, EMBEDDED_FONT_KEY) else family
+    _shown = ("鸿蒙 HarmonyOS Sans SC" if family in (None, EMBEDDED_FONT_KEY)
+              else "Comic Sans MS" if family == COMIC_FONT_KEY else family)
     print(f"[FONT] 界面字体已切换为: {_shown}（重刷 {n} 个控件）")
     return True
 
@@ -452,71 +849,29 @@ if os.getcwd() != _SCRIPT_DIR:
     except Exception:
         pass
 
-if sys.platform == "win32":
-    # 设置插件路径环境变量，让 libvlc 能找到 plugins 目录
-    if os.path.isdir(_VLC_DIR):
-        # exe 同级存在 VLC/（打包携带或手动复制）
-        os.environ["VLC_PLUGIN_PATH"] = _VLC_DIR
-        _vlc_dll = os.path.join(_VLC_DIR, "libvlc.dll")
-        if os.path.isfile(_vlc_dll):
-            os.environ["PYTHON_VLC_LIB_PATH"] = _vlc_dll
-    else:
-        # 回退：从注册表读取 VLC 安装路径，显式设置插件路径
-        # python-vlc 内部通过 ctypes 找 DLL 时会查注册表，但找到 DLL 后
-        # 不一定能正确定位 plugins 目录（尤其是 portable 版 VLC）。
-        # 手动读出路径并设置 VLC_PLUGIN_PATH，确保 vlc.Instance() 不失败。
-        _reg_vlc = None
-        try:
-            import winreg
-            for _hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                for _sub in (r"SOFTWARE\VideoLAN\VLC",
-                             r"SOFTWARE\WOW6432Node\VideoLAN\VLC"):
-                    try:
-                        _key = winreg.OpenKey(_hive, _sub)
-                        # VLC 注册表存的是 "InstallDir"，不是 (Default) 值
-                        _reg_vlc, _ = winreg.QueryValueEx(_key, "InstallDir")
-                        winreg.CloseKey(_key)
-                        if _reg_vlc and os.path.isdir(_reg_vlc):
-                            break
-                    except OSError:
-                        continue
-                if _reg_vlc:
-                    break
-        except Exception:
-            pass
-        if _reg_vlc and os.path.isdir(_reg_vlc):
-            _vlc_dll = os.path.join(_reg_vlc, "libvlc.dll")
-            if os.path.isfile(_vlc_dll):
-                os.environ["VLC_PLUGIN_PATH"] = _reg_vlc
-                os.environ["PYTHON_VLC_LIB_PATH"] = _vlc_dll
+# 注：播放后端已改为 mpv（libmpv），不再需要 libvlc 的插件路径/注册表探测。
+#     libmpv-2.dll 的定位与 `import mpv` 统一在下方 _init_mpv_backend() 里完成。
 
+_boot_tick("正在加载音频组件…")
 import pyttsx3
 import sounddevice as sd
 import numpy as np
-import vlc
 
 # 注：录音写盘用标准库 wave（等价 scipy.io.wavfile.write），避免仅为这一个函数引入
 #     scipy 及其 OpenBLAS 依赖（约 70MB 打包体积）。录音固定 int16 / 单声道 / 16kHz。
 
-# ---------- BGE 嵌入模型（Part B/C 语义相似度，可选） ----------
+# ---------- BGE 嵌入模型（Part B/C 语义相似度） ----------
 _BGE_MODEL_DIR = _resolve_model_dir("bge-small-en-v1.5")
 _bge_embedder = None  # 延迟加载，首次使用时初始化
 
-try:
-    import onnxruntime
-    print(f"onnxruntime import OK, version={onnxruntime.__version__}")
-except Exception as e:
-    print(f"onnxruntime import FAILED: {e}")
-    import traceback as _tb
-    print(_tb.format_exc())
-
-try:
-    from fastembed import TextEmbedding
-    _FASTEMBED_AVAILABLE = True
-    print("fastembed import OK")
-except ImportError as e:
-    _FASTEMBED_AVAILABLE = False
-    print(f"fastembed import FAILED: {e}")
+# ❗11-14 启动提速：fastembed 只在 Part B/C 语义评分时才用，顶层导入会连带
+#   拉起 huggingface_hub / tokenizers / loguru / tqdm / PIL 一大串。onnxruntime
+#   已在模块最顶部加载（见上方 CRT 顺序铁律），这里延后导入不会重新加载 ORT DLL。
+#   可用性**乐观置 True**：PyInstaller 的 frozen importer 不保证 find_spec 可靠，
+#   误判成 False 会让语义评分静默失效；真正失败由 _get_bge_model() 的
+#   try/except 兜底并写日志，绝不影响启动。
+_FASTEMBED_AVAILABLE = True
+TextEmbedding = None
 
 
 def _get_bge_model():
@@ -524,9 +879,10 @@ def _get_bge_model():
     模型目录存在且 fastembed 已安装时返回 TextEmbedding 对象，
     否则返回 None（调用方应回退到原始评估方法）。
     完全离线运行：不连接 HuggingFace 或任何外部服务。"""
-    global _bge_embedder
+    global _bge_embedder, _ORT_VERSION
     if _bge_embedder is not None:
-        if isinstance(_bge_embedder, TextEmbedding):
+        # 不可用时用 [] 作哨兵；不依赖 TextEmbedding 类型，避免为了 isinstance 提前导入
+        if not isinstance(_bge_embedder, list):
             print("[BGE] 返回已缓存的模型实例")
             return _bge_embedder
         else:
@@ -534,51 +890,55 @@ def _get_bge_model():
             return None
 
     print("[BGE] === 开始加载 BGE 嵌入模型 ===")
-    print(f"[BGE] 解析到的模型目录: {_BGE_MODEL_DIR}")
+    # ❗按当前 model_root 现取（用户可在「模型检查」里改存放目录）
+    bge_dir = component_dir("bge")
+    print(f"[BGE] 解析到的模型目录: {bge_dir}")
     print(f"[BGE] 路径解析逻辑: _BASE_DIR={_BASE_DIR}, _INTERNAL_DIR={_INTERNAL_DIR}")
-    print(f"[BGE] 目录存在: {os.path.isdir(_BGE_MODEL_DIR)}")
+    print(f"[BGE] 目录存在: {os.path.isdir(bge_dir)}")
     print(f"[BGE] fastembed 可用: {_FASTEMBED_AVAILABLE}")
 
     if not _FASTEMBED_AVAILABLE:
         print("[BGE] ❌ fastembed 未安装，回退简单匹配")
         _bge_embedder = []
         return None
-    if not os.path.isdir(_BGE_MODEL_DIR):
-        print(f"[BGE] ❌ 模型目录不存在: {_BGE_MODEL_DIR}")
+    if not os.path.isdir(bge_dir):
+        print(f"[BGE] ❌ 模型目录不存在: {bge_dir}")
         # 列出可能的位置帮助排查
-        for d in (_BASE_DIR, _INTERNAL_DIR, os.getcwd()):
-            p = os.path.join(d, "bge-small-en-v1.5")
-            print(f"[BGE]   检查 {d}/bge-small-en-v1.5 → {'√ 存在' if os.path.isdir(p) else '✗ 不存在'}")
+        for d in (bge_dir, _BASE_DIR, _INTERNAL_DIR, os.getcwd()):
+            p = os.path.join(d, "bge-small-en-v1.5") if d != bge_dir else d
+            print(f"[BGE]   检查 {p} → {'√ 存在' if os.path.isdir(p) else '✗ 不存在'}")
         _bge_embedder = []
         return None
 
-    # 检查必需的 ONNX 模型文件是否存在
-    onnx_file = os.path.join(_BGE_MODEL_DIR, "model_optimized.onnx")
-    print(f"[BGE] model_optimized.onnx: {'√' if os.path.isfile(onnx_file) else '✗ 不存在'}")
-    if not os.path.isfile(onnx_file):
-        # 尝试从 onnx/ 子目录复制
-        src = os.path.join(_BGE_MODEL_DIR, "onnx", "model.onnx")
-        if os.path.isfile(src):
-            print("[BGE] 尝试从 onnx/model.onnx 复制...")
-            try:
-                import shutil
-                shutil.copy2(src, onnx_file)
-                print("[BGE] 复制成功")
-            except Exception as e:
-                print(f"[BGE] 复制失败: {e}")
-        if not os.path.isfile(onnx_file):
-            print(f"[BGE] ❌ ONNX 文件缺失: {onnx_file}")
-            _bge_embedder = []
-            return None
+    # 检查必需的 ONNX 模型文件；顺手把旧版重复的两份合并成一份（只留根目录）
+    onnx_file = _bge_consolidate(bge_dir)
+    print(f"[BGE] model_optimized.onnx: {'√' if onnx_file else '✗ 不存在'}")
+    if not onnx_file:
+        print(f"[BGE] ❌ ONNX 文件缺失: {os.path.join(bge_dir, 'model_optimized.onnx')}")
+        _bge_embedder = []
+        return None
+
+    # ❗按需导入（11-14 启动提速）：fastembed 会连带拉起一大串依赖，只在真正评分时才加载
+    try:
+        from fastembed import TextEmbedding as _TE
+        try:
+            import onnxruntime as _ort_mod
+            _ORT_VERSION = _ort_mod.__version__
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[BGE] fastembed 导入失败：{e}")
+        _bge_embedder = []
+        return None
 
     # 强制离线模式
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    cache_dir = os.path.dirname(_BGE_MODEL_DIR)
+    cache_dir = os.path.dirname(bge_dir)
     print(f"[BGE] fastembed cache_dir: {cache_dir}")
     print(f"[BGE] fastembed 将在此目录下查找 bge-small-en-v1.5/ 子目录")
 
     try:
-        _bge_embedder = TextEmbedding(
+        _bge_embedder = _TE(
             model_name="BAAI/bge-small-en-v1.5",
             cache_dir=cache_dir,
             local_files_only=True,
@@ -595,8 +955,91 @@ def _get_bge_model():
         return None
 
 
+# ---------- 评分校准（2026-11-15） ----------
+# BGE 英文句向量余弦实际约 [0.45, 1.0]，不是 [-1, 1]。
+# 旧映射 (cos+1)/2 给所有输入兜 0.73 的底 → 乱说、占位串也拿 1.5/2 分。
+# c0 = 判 0 分的余弦下限（防送分）；c1 = 判满分的余弦下限（防误杀）。
+# 两者需用真人录音样本标定；改回旧分数只需把 _BGE_LEGACY_MAP 置 True。
+_BGE_LEGACY_MAP = False
+_BGE_C0, _BGE_C1 = 0.45, 0.90
+
+def _bge_score(cos):
+    if _BGE_LEGACY_MAP:
+        return max(0.0, min(1.0, (cos + 1.0) / 2.0))
+    return max(0.0, min(1.0, (cos - _BGE_C0) / (_BGE_C1 - _BGE_C0)))
+
+_RE_FAILED_REC = re.compile(r"^\[[^\]]*\]$")
+def _is_failed_recognition(text):
+    """Vosk 占位串 / 空识别结果：整行方括号，绝非真实语音，必须记 0 分。"""
+    if not isinstance(text, str) or not text.strip():
+        return True
+    return bool(_RE_FAILED_REC.match(text.strip()))
+
+def _norm_words(text):
+    """只归一化参考答案（Vosk 输出不带标点，hyp 不能动）。"""
+    return re.sub(r"""[.,!?;:"']""", "", text.lower()).split()
+
+# ── Part A 朗读比对专用归一化（11-27）──────────────────────────────
+# 旧 levenshtein_wer 里 ref 走 _norm_words、hyp 只 lower().split()，两边规则不对称：
+# 标点/大小写/连字符/数字词/缩写都会被算成错词；且分母固定 len(ref)，
+# hyp 多吐几个词（重复读、结巴、Vosk 误插）时 wer>1 → 直接 clamp 成 0 分。
+# 这里让原文与 Vosk 转写走同一套规则，只消除「书写差异」，不改词序、不动实词。
+# ❗_norm_words 本身保持原样：Part B/C 的 Jaccard / 词袋 / 要点匹配都依赖它，不能动。
+_A_NUM_WORDS = {}
+for _i, _w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()):
+    _A_NUM_WORDS[_w] = str(_i)
+_A_NUM_WORDS.update({
+    "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+    "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
+    "hundred": "100", "thousand": "1000",
+})
+
+_A_CONTRACTIONS = {
+    "it's": "it is", "that's": "that is", "there's": "there is",
+    "he's": "he is", "she's": "she is", "what's": "what is",
+    "who's": "who is", "where's": "where is", "how's": "how is",
+    "let's": "let us", "i'm": "i am",
+    "you're": "you are", "we're": "we are", "they're": "they are",
+    "i've": "i have", "you've": "you have", "we've": "we have", "they've": "they have",
+    "i'll": "i will", "you'll": "you will", "he'll": "he will",
+    "she'll": "she will", "we'll": "we will", "they'll": "they will", "it'll": "it will",
+    "don't": "do not", "doesn't": "does not", "didn't": "did not",
+    "isn't": "is not", "aren't": "are not", "wasn't": "was not", "weren't": "were not",
+    "can't": "can not", "cannot": "can not", "couldn't": "could not",
+    "won't": "will not", "wouldn't": "would not", "shouldn't": "should not",
+    "haven't": "have not", "hasn't": "has not", "hadn't": "had not",
+}
+
+def _norm_words_for_a(text):
+    """A 段朗读比对：原文与 Vosk 转写用同一套归一化。
+
+    统一小写 → 各种连字符/破折号当空格 → 去掉其余标点 →
+    缩写展开、英文数字词改阿拉伯数字；最后把残留撇号去掉。
+    只消除书写差异，不做同义词替换、不删实词、不改词序。
+    """
+    if not isinstance(text, str):
+        return []
+    s = text.lower().replace("\u2019", "'")
+    s = re.sub(r"[‐‑‒–—―-]", " ", s)
+    s = re.sub(r"[^\w\s']", "", s)
+    out = []
+    for tok in s.split():
+        if tok in _A_NUM_WORDS:
+            out.append(_A_NUM_WORDS[tok])
+            continue
+        if tok in _A_CONTRACTIONS:
+            out.extend(_A_CONTRACTIONS[tok].split())
+            continue
+        tok = tok.replace("'", "")
+        if tok:
+            out.append(tok)
+    return out
+
+
 def _embedding_cosine_similarity(text1, text2, embedder):
-    """用 BGE 嵌入计算两句英文的余弦相似度。返回 0.0~1.0 的浮点数。"""
+    """用 BGE 嵌入计算两句英文的余弦相似度，校准到 0.0~1.0 的得分。"""
     if not text1.strip() or not text2.strip():
         return 0.0
     embs = list(embedder.embed([text1, text2]))
@@ -607,15 +1050,17 @@ def _embedding_cosine_similarity(text1, text2, embedder):
     if norm_a == 0 or norm_b == 0:
         return 0.0
     sim = float(dot / (norm_a * norm_b))
-    # BGE 相似度范围约 [-1, 1]，归一化到 [0, 1]
-    return max(0.0, min(1.0, (sim + 1.0) / 2.0))
+    return _bge_score(sim)
 
-try:
-    from vosk import Model, KaldiRecognizer
-    VOSK_AVAILABLE = True
-except ImportError:
-    VOSK_AVAILABLE = False
+# ❗11-14 启动提速：vosk 的 cffi 扩展首次导入约 1.8s，但只在批改录音时才用。
+#   用 find_spec 判断包是否存在（不加载 DLL），实际用到时在下面两个函数里导入。
+#   同样乐观置 True（见 BGE 段注释）：导入失败由 recognize_audio_file() /
+#   load_vosk_model() 里的 try/except 兜底，不用 find_spec 猜。
+VOSK_AVAILABLE = True
+Model = None
+KaldiRecognizer = None
 
+_boot_tick("正在加载界面组件…")
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
@@ -715,45 +1160,1380 @@ class WindowsKeyBlocker:
                 self._proc = None
 
 # ------------------ 全局配置 ------------------
+# ❗11-14 写入权限修复：用户可写数据（settings/history/recordings/题库下载）统一放在
+#   「可写数据根」_DATA_DIR——程序目录可写（便携/自装 D 盘等）就地放（行为与旧版一致，
+#   老数据无缝沿用）；装在 Program Files 等不可写位置时自动退 %LOCALAPPDATA%\SoloTalk，
+#   并把旧目录里的历史数据一次性搬过去。普通权限用户从此批改/录音/存历史都不会再失败。
+def _pick_data_root():
+    try:
+        os.makedirs(_BASE_DIR, exist_ok=True)
+        probe = os.path.join(_BASE_DIR, ".solotalk_write_test")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return _BASE_DIR
+    except Exception:
+        pass
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), "AppData", "Local")
+    root = os.path.join(base, "SoloTalk")
+    try:
+        os.makedirs(root, exist_ok=True)
+    except Exception:
+        pass
+    return root
+
+
+_DATA_DIR = _pick_data_root()
+print(f"[DATA] 可写数据根: {_DATA_DIR}"
+      + ("" if _DATA_DIR == _BASE_DIR else "（程序目录不可写，已重定向）"))
+
+
+def _migrate_legacy_data():
+    """旧版把数据写在程序目录；本次若重定向到 LOCALAPPDATA，把旧数据一次性搬过去。"""
+    if _DATA_DIR == _BASE_DIR:
+        return
+    import shutil
+    for name in (SETTINGS_FILE, "history", "recordings", "题库下载"):
+        src = os.path.join(_BASE_DIR, name)
+        dst = os.path.join(_DATA_DIR, name)
+        try:
+            if not os.path.exists(src) or os.path.exists(dst):
+                continue
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            print(f"[DATA] 已迁移旧数据: {name} -> {_DATA_DIR}")
+        except Exception as e:
+            print(f"[DATA] 迁移 {name} 失败（不影响使用）: {e}")
+
+
 MODEL_PATH = _resolve_model_dir("vosk-model-small-en-us-0.15")
-RECORDINGS_DIR = "recordings"
-HISTORY_DIR = "history"
-# 创意工坊「题库」下载的题目包落盘目录（与 recordings/、history/ 同级，位于程序运行目录）
-WORKSHOP_DIR = "题库下载"
+RECORDINGS_DIR = os.path.join(_DATA_DIR, "recordings")   # ❗11-14 起为绝对路径
+HISTORY_DIR = os.path.join(_DATA_DIR, "history")
+# 创意工坊「题库」下载的题目包落盘目录（与 recordings/、history/ 同级，位于可写数据根）
+WORKSHOP_DIR = os.path.join(_DATA_DIR, "题库下载")
 SAMPLE_RATE = 16000
 TTS_TIMEOUT = 30
 
 # 用户偏好（是否在启动时自动检查更新）；存 JSON，失败一律静默降级为默认值
 SETTINGS_FILE = "solotalk_settings.json"
+_migrate_legacy_data()   # ❗必须在 SETTINGS_FILE 定义之后调用（迁移清单里有它）
+
+
+def _settings_path():
+    """偏好设置文件的落盘位置：跟随可写数据根（旧版是 exe 同级）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.join(_DATA_DIR, SETTINGS_FILE)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_FILE)
 
 
 def _load_settings():
-    """读取偏好设置；文件不存在/损坏时返回 {}（调用方用默认值）。"""
-    try:
-        path = _resolve_resource_file(SETTINGS_FILE) or SETTINGS_FILE
-        if os.path.isfile(path):
+    """读取偏好设置；文件不存在/损坏时返回 {}（调用方用默认值）。
+
+    兼容旧版：新位置没有时，再试着读 exe 同级的旧文件（只读不写，迁移函数会搬）。
+    """
+    for path in (_settings_path(), _resolve_resource_file(SETTINGS_FILE)):
+        if not path or not os.path.isfile(path):
+            continue
+        try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 return data
-    except Exception as e:
-        print(f"[SETTINGS] 读取失败，使用默认值: {e}")
+        except Exception as e:
+            print(f"[SETTINGS] 读取失败({path})，使用默认值: {e}")
     return {}
 
 
 def _save_settings(data):
-    """写入偏好设置（写在程序同级的可写位置）；失败静默，不影响使用。"""
+    """写入偏好设置（跟随可写数据根，Program Files 下也能写）；失败静默，不影响使用。"""
     try:
-        if getattr(sys, "frozen", False):
-            path = os.path.join(_BASE_DIR, SETTINGS_FILE)
-        else:
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_FILE)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(_settings_path(), "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
         return True
     except Exception as e:
         print(f"[SETTINGS] 保存失败: {e}")
         return False
+
+# ================== 模型/组件管理：存放路径 · 状态检查 · 按需下载 ==================
+# 背景：vosk 模型(~39MB) + BGE 模型(~133MB) + mpv(libmpv-2.dll, ~115MB) 合计近 290MB，
+#   以前随安装包一起分发（产物 ~900MB）。现在改为**首次启动按需下载**：
+#   · 安装包只带程序本体；
+#   · 三个组件共用一套「路径解析 → 状态检查 → 下载（进度/重试/断点续传）→ 安装校验」；
+#   · UI 两处消费：首次启动向导 & 「更多 → 模型检查」。
+# 存放根目录 model_root 默认 = 程序目录（与 recordings/history 同层）；程序目录不可写时
+# （装在 Program Files 等）自动退到 %LOCALAPPDATA%\SoloTalk\models；用户可改成任意目录，
+# 改完立即逐个校验。
+MODEL_ROOT_KEY = "model_root"          # 设置项：模型存放根目录
+MODEL_DIRS_KEY = "model_dirs"          # 设置项：单组件覆盖根目录 {key: root}（优先于 model_root）
+COMPONENT_DIRS = {                     # 组件 → 在根目录下的子目录名
+    "vosk": "vosk-model-small-en-us-0.15",
+    "bge":  "bge-small-en-v1.5",
+    "mpv":  "mpv_dll",
+}
+COMPONENT_ORDER = ("mpv", "vosk", "bge")
+# 组件 → 下载项 label 的首词（_download_with_retry 的 label），用于按组件回显「最终下载源」
+_COMPONENT_SRC_TOKEN = {"mpv": "libmpv", "vosk": "Vosk", "bge": "BGE"}
+_MPV_PKG_DIRNAME = "mpv_pkg"              # 安装包内置的 mpv 压缩包目录（7z + 7zr.exe）
+COMPONENT_META = {
+    "mpv":  {"name": "mpv 播放组件",       "desc": "Part A 视频与全部音频播放（必需）",
+             "required": True,  "size_hint": "约 115 MB", "home": "https://github.com/zhongfly/mpv-winbuild/releases"},
+    "vosk": {"name": "Vosk 语音识别模型",  "desc": "录音转文字（离线 STT，批改必需）",
+             "required": True,  "size_hint": "约 39 MB",
+             "home": "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"},
+    # ❗2026-10-31 起 required=False：**不挡启动**，进软件后后台静默下载（右下角小提示）。
+    #   它只影响 Part B/C 的语义相似度打分，没装好会回退关键词匹配（能做题，只是分粗一点）；
+    #   133MB 在慢网下要等几十秒，没必要让用户盯着进度条才能进软件。
+    "bge":  {"name": "BGE 语义模型",       "desc": "Part B/C 语义相似度评分（后台自动下载）",
+             "required": False, "size_hint": "约 133 MB", "home": "https://hf-mirror.com/Xenova/bge-small-en-v1.5"},
+}
+
+
+def _human_size(n):
+    """字节数 → 易读文本（MB 为主，模型文件都在 MB 量级）。"""
+    try:
+        n = float(n)
+    except Exception:
+        return "—"
+    if n >= 1024 * 1024 * 1024:
+        return f"{n / 1073741824:.2f} GB"
+    if n >= 1024 * 1024:
+        return f"{n / 1048576:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{int(n)} B"
+
+
+_DIR_SIZE_CACHE = {}
+
+
+def _dir_size(path):
+    """目录总大小（任一文件读不到就跳过，不抛异常）。
+
+    ❗11-14 启动提速：component_status() 启动期被调用 6~7 次，每次递归遍历
+    68MB 的 vosk / 566MB 的 bge 目录在机械盘上很贵。进程内缓存结果，
+    组件下载完会由 refresh_runtime_paths() 清空缓存再重算。
+    """
+    try:
+        cached = _DIR_SIZE_CACHE.get(path)
+        if cached is not None:
+            return cached
+    except Exception:
+        pass
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        _DIR_SIZE_CACHE[path] = total
+    except Exception:
+        pass
+    return total
+
+
+def _is_writable_dir(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".solotalk_write_test")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("1")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+def _localappdata_root():
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "SoloTalk", "models")
+
+
+_MODEL_ROOT_CACHE = {"path": None}
+
+
+def get_model_root(refresh=False):
+    """模型存放根目录：① 用户设置 ② 程序目录 ③ %LOCALAPPDATA%\\SoloTalk\\models。"""
+    if _MODEL_ROOT_CACHE["path"] and not refresh:
+        return _MODEL_ROOT_CACHE["path"]
+    saved = ""
+    try:
+        saved = str(_load_settings().get(MODEL_ROOT_KEY, "") or "").strip()
+    except Exception as e:
+        print(f"[MODEL] 读取存放路径设置失败：{e}")
+    if saved and os.path.isdir(saved):
+        root = saved
+    elif _DATA_DIR == _BASE_DIR:
+        root = _BASE_DIR      # 程序目录可写（与 history/recordings 同层，旧行为）
+    else:
+        root = _localappdata_root()   # Program Files 等 → %LOCALAPPDATA%\SoloTalk\models
+        try:
+            os.makedirs(root, exist_ok=True)
+        except Exception:
+            pass
+    _MODEL_ROOT_CACHE["path"] = root
+    return root
+
+
+def set_model_root(path):
+    """修改模型存放根目录 → 写设置 + 刷新运行时路径。返回 (是否成功, 说明)。"""
+    path = (path or "").strip().strip('"')
+    if not path:
+        return False, "路径为空"
+    if not os.path.isdir(path):
+        return False, f"目录不存在：{path}"
+    st = _load_settings()
+    st[MODEL_ROOT_KEY] = path
+    if not _save_settings(st):
+        return False, "设置写入失败（程序目录可能不可写）"
+    _MODEL_ROOT_CACHE["path"] = path
+    refresh_runtime_paths()
+    print(f"[MODEL] 模型存放根目录已改为: {path}")
+    return True, f"已切换到 {path}（已重新校验）"
+
+
+def _component_roots():
+    """单组件覆盖根目录（key → root）。读不到就是空 dict。"""
+    try:
+        d = _load_settings().get(MODEL_DIRS_KEY) or {}
+        return {str(k): str(v) for k, v in d.items() if isinstance(v, str) and v.strip()}
+    except Exception as e:
+        print(f"[MODEL] 读取单组件路径失败：{e}")
+        return {}
+
+
+def get_component_root(key):
+    """该组件实际用的根目录：单组件设置优先，其次全局 model_root。"""
+    try:
+        p = _component_roots().get(key, "").strip()
+        if p and os.path.isdir(p):
+            return p
+    except Exception:
+        pass
+    return get_model_root()
+
+
+def set_component_root(key, path):
+    """给单个组件单独指定存放位置（覆盖全局 model_root）。返回 (是否成功, 说明)。"""
+    path = (path or "").strip().strip('"')
+    if not path:
+        return False, "路径为空"
+    if not os.path.isdir(path):
+        return False, f"目录不存在：{path}"
+    # 用户直接选到了「模型目录本身」（目录名就是标准名 / 里面已经是该组件）→
+    # 记它的**上一层**，这样 component_dir() 拼出来仍是用户选的那个目录
+    norm = os.path.normpath(path)
+    if os.path.basename(norm) == COMPONENT_DIRS[key] or _component_valid(key, norm):
+        parent = os.path.dirname(norm)
+        if parent and os.path.isdir(parent):
+            path = parent
+    st = _load_settings()
+    dirs = st.get(MODEL_DIRS_KEY) or {}
+    dirs[key] = path
+    st[MODEL_DIRS_KEY] = dirs
+    if not _save_settings(st):
+        return False, "设置写入失败（程序目录可能不可写）"
+    refresh_runtime_paths()
+    print(f"[MODEL] 组件 {key} 存放位置已改为: {path} → {component_dir(key)}")
+    return True, f"已切换到 {component_dir(key)}（已重新校验）"
+
+
+def clear_component_root(key):
+    """取消单组件覆盖，回到全局 model_root。"""
+    st = _load_settings()
+    dirs = st.get(MODEL_DIRS_KEY) or {}
+    if key in dirs:
+        dirs.pop(key)
+        if dirs:
+            st[MODEL_DIRS_KEY] = dirs
+        else:
+            st.pop(MODEL_DIRS_KEY, None)      # 全清完了就别留个空 dict
+        _save_settings(st)
+    refresh_runtime_paths()
+    return True, f"{COMPONENT_META[key]['name']} 已恢复使用统一存放路径"
+
+
+def component_dir(key):
+    """组件目录（随 model_root / 单组件设置变化，调用方每次取，不要缓存）。"""
+    return os.path.join(get_component_root(key), COMPONENT_DIRS[key])
+
+
+def _component_valid(key, d):
+    """目录里是否真有可用的组件（只查文件，不做加载）。"""
+    try:
+        if key == "vosk":
+            return (os.path.isfile(os.path.join(d, "am", "final.mdl"))
+                    and os.path.isdir(os.path.join(d, "graph")))
+        if key == "bge":
+            return (os.path.isfile(os.path.join(d, "model_optimized.onnx"))
+                    or os.path.isfile(os.path.join(d, "onnx", "model.onnx")))
+        if key == "mpv":
+            p = os.path.join(d, "libmpv-2.dll")
+            return os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024
+    except Exception:
+        return False
+    return False
+
+
+def _bundled_candidates(key):
+    """打包内置的候选目录（spec 的 datas 会把模型塞到 _internal 下，而 model_root 是 exe 目录）。"""
+    name = COMPONENT_DIRS[key]
+    out = []
+    for b in (_INTERNAL_DIR, _BASE_DIR, _SCRIPT_DIR):
+        if b:
+            d = os.path.join(b, name)
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def resolve_component_dir(key):
+    """实际生效的目录：先看 model_root（用户指定 / 下载落点），再退回安装包内置的那一套。
+    这样打包内置的 vosk 模型能被认出来，用户就不会被要求再下一遍。"""
+    d = component_dir(key)
+    if _component_valid(key, d):
+        return d
+    for alt in _bundled_candidates(key):
+        if _component_valid(key, alt):
+            return alt
+    return d
+
+
+def _mpv_search_dirs():
+    """libmpv-2.dll 的候选目录（按优先级）：模型根目录 → 程序目录 → _internal → 脚本目录。"""
+    bases, seen = [], set()
+    # 单组件单独指定的位置优先（用户可能把 mpv 单独放到别的盘）
+    for b in (get_component_root("mpv"), get_model_root(), _BASE_DIR, _INTERNAL_DIR, _SCRIPT_DIR):
+        if b and b not in seen:
+            seen.add(b)
+            bases.append(b)
+    out = []
+    for b in bases:
+        for sub in ("mpv_dll", "mpv"):
+            d = os.path.join(b, sub)
+            if d not in out:
+                out.append(d)
+    return out
+
+
+# ---------------- mpv：Vulkan loader 随包分发 + 加载失败的真实原因 ----------------
+# shinchiro 20260808 起的 libmpv-2.dll 把 vulkan-1.dll 改成**硬导入**（12 个 vk* 符号，
+# delay-import 目录为空）。Vulkan loader 由显卡驱动 / Vulkan Runtime 提供，不是 Windows 自带：
+# 用「Microsoft 基本显示适配器」或老驱动的机器，LoadLibrary 在 mpv 任何代码跑之前就拒绝
+# （python-mpv 抛 OSError，__cause__ 里带 winerror=126），现象是「dll 明明在却加载不了」。
+# python-mpv 用 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR → 把 loader 放到 libmpv-2.dll 同目录即可。
+_VULKAN_LOADER_NAME = "vulkan-1.dll"
+_VULKAN_LOADER_MIN = 100 * 1024
+_MPV_LOAD_ERROR = None    # 见 _init_mpv_backend()：{code,title,hint,advice,dll,kind,text}
+
+# Windows 错误码 → (简短原因, 解释, 可操作建议)。126 是这次两台机器最常见的那个。
+_MPV_WINERR = {
+    126: ("缺少依赖 DLL",
+          "libmpv-2.dll 依赖的系统组件没找齐。最常见是 vulkan-1.dll（显卡驱动 / Vulkan Runtime 才有），Win7/8.1 还会缺 UCRT / WinRT 接口集。",
+          "请确认 mpv_dll 目录里有随包分发的 vulkan-1.dll；仍失败请安装或更新显卡驱动（或 LunarG Vulkan Runtime）后重启，并确认系统是 Win10/11 64 位。"),
+    127: ("缺少 DLL 接口",
+          "系统自带的 DLL 版本过旧，缺少 libmpv 需要的接口（常见于 Win7/8.1 或精简版系统）。",
+          "升级到 Windows 10/11 64 位，或补齐最新 UCRT / 显卡驱动后重试。"),
+    5: ("访问被拒绝",
+        "Windows 或安全软件阻止加载 libmpv-2.dll（QQ / 微信传来的压缩包常带「网络来源」锁定标记）。",
+        "右键 libmpv-2.dll → 属性 → 解除锁定；把整个 SoloTalk 文件夹加入 Defender / 杀软白名单；必要时用管理员身份运行，或移到 C 盘根目录（全英文、无空格）。"),
+    193: ("DLL 位数不匹配或文件损坏",
+          "libmpv-2.dll 不是有效的 64 位 DLL，或下载 / 解压不完整。",
+          "到「更多 → 模型检查」重新下载一次 mpv 组件。"),
+    1114: ("DLL 初始化失败",
+           "libmpv 初始化被系统拒绝，多为安全软件拦截或显卡驱动异常。",
+           "给 SoloTalk 文件夹加白名单并重启；仍失败请更新显卡驱动。"),
+}
+
+
+def _vulkan_loader_source():
+    """随包的 vulkan-1.dll 在哪：mpv_pkg/（和 7z 同目录）→ 本机 System32（开发机兜底）。"""
+    for d in _mpv_pkg_dirs():
+        p = os.path.join(d, _VULKAN_LOADER_NAME)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > _VULKAN_LOADER_MIN:
+                return p
+        except Exception:
+            pass
+    windir = os.environ.get("WINDIR") or "C:/Windows"
+    p = os.path.join(windir, "System32", _VULKAN_LOADER_NAME)
+    try:
+        if os.path.isfile(p) and os.path.getsize(p) > _VULKAN_LOADER_MIN:
+            return p
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_vulkan_loader(dll_dir):
+    """把 vulkan-1.dll 放到 libmpv-2.dll 同目录。
+
+    ❗每次启动都跑：覆盖安装旧包的用户，mpv_dll 里已有 dll 但没 loader，靠这里自动补上，
+    不需要手删 mpv_dll。拷贝失败只记日志，绝不阻断启动。
+    """
+    if sys.platform != "win32" or not dll_dir:
+        return False
+    dst = os.path.join(dll_dir, _VULKAN_LOADER_NAME)
+    try:
+        if os.path.isfile(dst) and os.path.getsize(dst) > _VULKAN_LOADER_MIN:
+            return True
+        src = _vulkan_loader_source()
+        if not src:
+            print(f"[MPV] 未找到 {_VULKAN_LOADER_NAME}（包里和 System32 都没有）"
+                  f"→ 没显卡驱动的机器可能加载失败")
+            return False
+        shutil.copy2(src, dst)
+        print(f"[MPV] 已补 Vulkan loader：{dst}  ←  {src}")
+        return True
+    except Exception as e:
+        print(f"[MPV] 补 Vulkan loader 失败（不阻断启动）：{e}")
+        return False
+
+
+def _mpv_winerror(exc):
+    """python-mpv 把 ctypes.CDLL 的原始 OSError 挂在 __cause__ 上，Windows 错误码在那里。"""
+    e, n = exc, 0
+    while e is not None and n < 6:
+        code = getattr(e, "winerror", None)
+        if code:
+            return int(code)
+        e = getattr(e, "__cause__", None) or getattr(e, "__context__", None)
+        n += 1
+    return None
+
+
+def _mpv_dialog_message():
+    """启动弹窗的一句话结论（不再说「找不到 libmpv」）。"""
+    err = _MPV_LOAD_ERROR or {}
+    if err.get("kind") == "missing":
+        return "未找到可用的 libmpv-2.dll，播放功能无法启动。"
+    code = err.get("code")
+    if code:
+        return (f"libmpv-2.dll 已找到，但 Windows 无法加载"
+                f"（错误码 {code}：{err.get('title', '原因未知')}）。")
+    return "libmpv-2.dll 已找到，但 Windows 无法加载（真实原因已写入诊断日志）。"
+
+
+def _mpv_failure_text(include_head=True):
+    """给启动弹窗 / PracticePage 的 RuntimeError 用的人话说明。"""
+    err = _MPV_LOAD_ERROR or {}
+    lines = []
+    if include_head:
+        lines.append(_mpv_dialog_message())
+    for key in ("hint", "advice"):
+        if err.get(key):
+            lines.append((("处理建议：" + err[key]) if key == "advice" else err[key]))
+    if err.get("dll"):
+        lines.append("文件位置：" + str(err["dll"]).replace("\\", "/"))
+    lines.append("诊断日志：" + str(_diag_project_log).replace("\\", "/"))
+    return "\n".join(lines)
+
+
+def _mpv_marker_path(d):
+    """记录「这份 dll 来自哪个 7z」的小标记文件（用来识别老版本留下的 v3 dll）。"""
+    return os.path.join(d, "_mpv_src.txt")
+
+
+def _mpv_dll_stale(d):
+    """这个 mpv_dll 目录里的 dll 该不该作废重装？
+
+    - 标记写着 v2/v3 → 一律重装成通用版（老 CPU 加载 v3 会 0xC000001D 崩）；
+    - 没有标记（2.5 及更早装的 / 用户自己放的）→ 只有确认 CPU 支持 AVX2 才敢留。
+    """
+    try:
+        with open(_mpv_marker_path(d), "r", encoding="utf-8") as f:
+            txt = f.read()
+    except Exception:
+        return not _cpu_supports_avx2()
+    if "-v3-" in txt:                     # AVX2 版 → CPU 撑不住就换掉
+        return not _cpu_supports_avx2()
+    if "-v2-" in txt:                     # v2 要 SSE4.2，连 AVX 都没开的机器肯定不行
+        return not _cpu_has_avx()
+    return False
+
+
+def _find_mpv_dll():
+    """返回找到的 libmpv-2.dll 完整路径（含其所在目录），找不到返回 (None, None)。"""
+    for d in _mpv_search_dirs():
+        try:
+            p = os.path.join(d, "libmpv-2.dll")
+            if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
+                if _mpv_dll_stale(d):
+                    print(f"[MPV] 跳过 {d}：这份 libmpv 在当前 CPU 上可能加载不了"
+                          f"（AVX2 版或没有版本标记）→ 重装通用版")
+                    continue
+                return p, d
+        except Exception:
+            continue
+    return None, None
+
+
+def _mpv_version_text():
+    """mpv 版本信息：优先客户端 API 版本（major.minor），拿不到就退回文件大小。"""
+    dll, _d = _find_mpv_dll()
+    size_txt = _human_size(os.path.getsize(dll)) if dll and os.path.isfile(dll) else "—"
+    ver = ""
+    try:
+        if MPV_AVAILABLE and mpv is not None:
+            raw = int(getattr(mpv, "MPV_VERSION", 0) or 0)
+            if raw:
+                ver = f"libmpv API {raw >> 16}.{raw & 0xFFFF}"
+    except Exception:
+        ver = ""
+    return (f"{ver} · {size_txt}" if ver else f"dll {size_txt}"), dll
+
+
+def component_status(key):
+    """统一状态查询：{"ok","name","path","version","detail","required","size_hint","home"}。"""
+    meta = COMPONENT_META[key]
+    st = {"key": key, "name": meta["name"], "desc": meta["desc"], "required": meta["required"],
+          "size_hint": meta["size_hint"], "home": meta["home"],
+          "ok": False, "path": "", "version": "—", "detail": ""}
+    try:
+        st["custom"] = bool(_component_roots().get(key, "").strip())
+    except Exception:
+        st["custom"] = False
+    try:
+        if key == "vosk":
+            d = resolve_component_dir("vosk")
+            st["path"] = d
+            ok = (os.path.isfile(os.path.join(d, "am", "final.mdl"))
+                  and os.path.isdir(os.path.join(d, "graph")))
+            st["ok"] = ok
+            st["version"] = "vosk-model-small-en-us-0.15"
+            st["detail"] = (f"占用 {_human_size(_dir_size(d))}" if ok
+                            else "缺少 am/final.mdl 或 graph/ → 无法转写录音")
+            if ok and d != component_dir("vosk"):
+                st["detail"] += "（安装包内置）"
+            if not VOSK_AVAILABLE:
+                st["detail"] = "Python 包 vosk 未安装（pip install vosk）"
+        elif key == "bge":
+            d = resolve_component_dir("bge")
+            st["path"] = d
+            # 启动时顺手去重：旧版 copy2 留下的重复原件会白占额外 126MB
+            onnx = _bge_consolidate(d)
+            # 只读安装目录（内置模型）合并会失败，此时仍按「有一份即可用」判定
+            st["ok"] = bool(onnx) or os.path.isfile(os.path.join(d, "onnx", "model.onnx"))
+            # 版本号只用于显示；不为它把 onnxruntime 拖进启动链路
+            _ort = _ORT_VERSION
+            st["version"] = f"bge-small-en-v1.5 · onnxruntime {_ort}"
+            st["detail"] = (f"占用 {_human_size(_dir_size(d))}" if st["ok"]
+                            else "缺少 model_optimized.onnx → Part B/C 回退关键词匹配")
+            if st["ok"] and d != component_dir("bge"):
+                st["detail"] += "（安装包内置）"
+            if st["ok"] and not _FASTEMBED_AVAILABLE:
+                st["detail"] += "（fastembed 不可用，语义评分不生效）"
+        elif key == "mpv":
+            dll, d = _find_mpv_dll()
+            st["path"] = d or component_dir("mpv")
+            st["ok"] = bool(dll)
+            ver, _ = _mpv_version_text()
+            st["version"] = ver
+            st["detail"] = "可播放视频/音频" if st["ok"] else "缺少 libmpv-2.dll → 无法播放"
+            if st["ok"] and not MPV_AVAILABLE and _MPV_LOAD_ERROR:
+                # 文件在、但 Windows 加载失败：别再显示「可播放」误导用户
+                st["detail"] = _mpv_dialog_message()
+            if not st["ok"]:
+                _bz = _find_bundled_mpv_7z()
+                if _bz:
+                    st["detail"] = ("安装包已带压缩包（首次启动本地解压，无需联网）"
+                                    f"：{os.path.basename(_bz)}")
+    except Exception as e:
+        st["detail"] = f"检查失败：{e}"
+    return st
+
+
+def refresh_runtime_paths():
+    """model_root 变化或组件装好后调用：刷新全局路径 + 重新探测 mpv + 丢弃 BGE 缓存实例。"""
+    global MODEL_PATH, _BGE_MODEL_DIR, _bge_embedder
+    _DIR_SIZE_CACHE.clear()      # 组件刚装好，目录大小要重算
+    MODEL_PATH = resolve_component_dir("vosk")
+    _BGE_MODEL_DIR = resolve_component_dir("bge")
+    _bge_embedder = None          # 下次评分时按新目录重建
+    refresh_mpv_backend()
+
+
+def refresh_mpv_backend():
+    """重新定位 libmpv-2.dll 并（必要时）导入 python-mpv。"""
+    global _MPV_DLL_DIR
+    _MPV_DLL_DIR = None
+    _init_mpv_backend()
+    # 注：mpv 模块已在 sys.modules 里时不会重新加载（dll 句柄沿用首次找到的那份），
+    # 这在「已装好 mpv 后仅换存放目录」的极端场景下才可能出现，重启程序即可生效。
+    print(f"[MODEL] 播放后端刷新：MPV_AVAILABLE={MPV_AVAILABLE} dir={_MPV_DLL_DIR}")
+
+
+# ---------------------------- 下载（进度 / 重试 / 断点续传） ----------------------------
+# 三个组件的下载地址集中在这里，日后换 CDN / 自建镜像只改这一块。
+_DOWNLOAD_UA = "SoloTalk Desktop (Windows)"
+VOSK_MODEL_ZIP_URLS = [
+    "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip",
+]
+_BGE_HF_HOSTS = ["https://hf-mirror.com", "https://huggingface.co"]
+_BGE_REPO = "Xenova/bge-small-en-v1.5"
+_BGE_FILES = ["config.json", "tokenizer.json", "tokenizer_config.json",
+              "special_tokens_map.json", "vocab.txt", "quantize_config.json",
+              "onnx/model.onnx"]
+
+
+def _bge_consolidate(d):
+    """BGE 模型在磁盘上只保留根目录一份 model_optimized.onnx（省 126MB）。
+
+    旧版 _install_bge 用 shutil.copy2 把下载的 onnx/model.onnx 复制到根目录，
+    两份字节完全相同（SHA256 一致）却各占 133MB。现在统一成一份：
+      · 只有原件            → 移动为根目录那份（不再复制）
+      · 两份都在            → 删掉原件，保留根目录那份
+      · 根目录那份是空文件  → 用原件覆盖
+    顺手收掉空的 onnx/ 目录。失败静默（只读安装目录等），不影响评分 / 启动。
+    返回根目录模型路径；确实没有可用模型则返回 None。
+    """
+    if not d or not os.path.isdir(d):
+        return None
+    dst = os.path.join(d, "model_optimized.onnx")
+    raw = os.path.join(d, "onnx", "model.onnx")
+    try:
+        if os.path.isfile(raw):
+            if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+                os.replace(raw, dst)     # 同盘移动 + 可覆盖，原子操作
+                print("[BGE] 已把 onnx/model.onnx 移动为 model_optimized.onnx")
+            else:
+                os.remove(raw)
+                print("[BGE] 已删除重复的 onnx/model.onnx（只保留根目录一份）")
+        onnx_dir = os.path.dirname(raw)
+        if os.path.isdir(onnx_dir) and not os.listdir(onnx_dir):
+            os.rmdir(onnx_dir)
+    except Exception as e:
+        print(f"[BGE] 合并模型文件失败（不影响使用）: {e}")
+    try:
+        return dst if os.path.isfile(dst) and os.path.getsize(dst) > 0 else None
+    except Exception:
+        return None
+
+
+_MPV_RELEASES_API = "https://api.github.com/repos/zhongfly/mpv-winbuild/releases?per_page=5"
+# mpv 官方 Windows 构建同时托管在 SourceForge，且 **历史版本永久保留**（GitHub 的旧 release
+# 会被清理，写死的 GitHub 直链过一阵就 404）。国内实测 SF 比 GitHub 直连稳得多 → 放在首位。
+_MPV_SF_RSS = "https://sourceforge.net/projects/mpv-player-windows/rss?path=/libmpv"
+_MPV_SF_DL = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/{name}"
+_MPV_VARIANT = "x86_64"      # ❗通用版：不带 -v2/-v3，任何 x64 CPU 都能跑
+# 兜底：SF 上确认存在的一版（SF 不清旧文件，所以这条不会失效；同样取通用版）
+_MPV_SF_FALLBACK_NAME = "mpv-dev-x86_64-20261030-git-8e5a96fc45.7z"
+_MPV_SF_FALLBACK_NAME_V3 = "mpv-dev-x86_64-v3-20261018-git-01e2533f31.7z"
+# GitHub 直连不通时的代理前缀（第三方，仅作备选）
+_MPV_GH_PROXIES = ["https://gh-proxy.com/"]
+_7Z_TOOL_URLS = ["https://www.7-zip.org/a/7zr.exe",
+                 "https://downloads.sourceforge.net/project/sevenzip/7-Zip/24.09/7zr.exe"]
+
+
+def _http_head_size(url, timeout=15):
+    """取文件大小（用于进度显示与体积预估）；失败返回 0。"""
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": _DOWNLOAD_UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
+def _finalize_download(tmp, dest):
+    """.part → 正式文件。Windows 上杀软可能在刚写完的瞬间占用文件（WinError 32），
+    所以先重试几次 os.replace，实在不行退化为「复制 + 删除」。"""
+    for _i in range(6):
+        try:
+            os.replace(tmp, dest)
+            return
+        except Exception as e:
+            print(f"[MODEL] 落盘重试 {_i + 1}/6：{e}")
+            time.sleep(0.4)
+    shutil.copy2(tmp, dest)
+    try:
+        os.remove(tmp)
+    except Exception:
+        pass
+
+
+# 更新包分段并发下载：GitHub release 与部分加速代理会限制**单连接**速率
+# （实测直连 0.1~0.3 MB/s），切 4 段各自 Range 后能叠加到 1 MB/s 以上。
+# ❗只给更新包用：组件下载是「不同服务器各一个线程」，同一主机再分块反而更慢（见 ModelSetupWorker 注释）。
+_UPDATE_PARTS = 4
+_UPDATE_PART_MIN = 8 << 20      # < 8MB 不值得分段，握手/合并开销盖过收益
+_UPDATE_PART_MAX = 8
+
+
+def _range_probe(url, timeout=12):
+    """探测 (总字节数, 是否支持 Range)。用 `Range: bytes=0-0` 而不是 HEAD：
+    部分加速代理不实现 HEAD，但 Range 是断点续传的必备能力，探测结果更贴近实际。"""
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": _DOWNLOAD_UA, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code = getattr(r, "status", 0)
+            cr = str(r.headers.get("Content-Range") or "")
+            if code == 206 and "/" in cr:
+                try:
+                    return int(cr.rsplit("/", 1)[1]), True
+                except Exception:
+                    return 0, False
+            try:
+                ln = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                ln = 0
+            return ln, False
+    except Exception as e:
+        print(f"[DL] Range 探测失败 {urllib.parse.urlparse(url).netloc} → {type(e).__name__}: {e}")
+        return 0, False
+
+
+def _http_download_parts(url, dest, parts=None, progress=None, cancel=None, timeout=30):
+    """同一个文件切 N 段并发下载（每段独立 Range 请求），下完顺序合并。
+
+    返回 True = dest 已就绪；返回 False = **别走这条路**，调用方应回退单流
+    `_http_download`。原则：并发只能更快，绝不能把「本来能下」变成「完全下不了」。
+
+    段文件为 `dest.p{i}`：中途取消/断网后重跑会从各段末尾接着下，不会白下。
+    """
+    total, ranged = _range_probe(url)
+    if not ranged or total < _UPDATE_PART_MIN:
+        return False
+    n = _UPDATE_PARTS if parts is None else int(parts)
+    n = max(2, min(n, _UPDATE_PART_MAX))
+    span = max(1 << 20, total // n)          # 每段至少 1MB
+    segs = []
+    for i in range(n):
+        start = i * span
+        if start >= total:
+            break
+        segs.append({"idx": i, "start": start,
+                     "end": min(total - 1, start + span - 1),
+                     "have": 0, "err": "", "no_range": False})
+    if len(segs) < 2:
+        return False
+    for sg in segs:
+        p = f"{dest}.p{sg['idx']}"
+        sg["path"] = p
+        have = os.path.getsize(p) if os.path.isfile(p) else 0
+        need = sg["end"] - sg["start"] + 1
+        if have > need:                       # 异常残留，丢掉重来
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+            have = 0
+        sg["have"] = have
+    lock = threading.Lock()
+    abort = threading.Event()
+    host = urllib.parse.urlparse(url).netloc
+    print(f"[DL] 分段下载：{len(segs)} 段 · {total / 1048576:.1f} MB · {host}")
+
+    def _worker(sg):
+        try:
+            pos = sg["start"] + sg["have"]
+            if pos > sg["end"]:
+                return
+            req = urllib.request.Request(url, headers={
+                "User-Agent": _DOWNLOAD_UA,
+                "Range": f"bytes={pos}-{sg['end']}"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if getattr(r, "status", 0) != 206:
+                    sg["err"] = f"源不支持分段（HTTP {getattr(r, 'status', '?')}）"
+                    sg["no_range"] = True
+                    abort.set()
+                    return
+                with open(sg["path"], "ab" if sg["have"] else "wb") as f:
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            abort.set()
+                            return
+                        buf = r.read(65536)
+                        if not buf:
+                            break
+                        f.write(buf)
+                        with lock:
+                            sg["have"] += len(buf)
+                            done = sum(x["have"] for x in segs)
+                        _emit_progress(progress, done, total, "")
+        except Exception as e:
+            sg["err"] = f"{type(e).__name__}: {e}"
+            abort.set()
+
+    ths = [threading.Thread(target=_worker, args=(sg,), daemon=True) for sg in segs]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+
+    short = [sg for sg in segs if sg["have"] < sg["end"] - sg["start"] + 1]
+    bad = [sg for sg in segs if sg["err"]]
+    cancelled = cancel is not None and cancel.is_set()
+    if abort.is_set() or short or bad:
+        why = (bad[0]["err"] if bad else ("已取消" if cancelled else "分段未完成"))
+        print(f"[DL] 分段下载中止（{why}）")
+        # 只有「源根本不支持 Range」才丢段文件；网络中断/取消一律保留，便于下次续传
+        if any(sg["no_range"] for sg in segs):
+            for sg in segs:
+                try:
+                    os.remove(sg["path"])
+                except Exception:
+                    pass
+        return False
+
+    tmp = dest + ".part"
+    try:
+        with open(tmp, "wb") as out:
+            for sg in sorted(segs, key=lambda x: x["idx"]):
+                with open(sg["path"], "rb") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+        _finalize_download(tmp, dest)
+    except Exception as e:
+        print(f"[DL] 分段合并失败: {type(e).__name__}: {e}")
+        return False
+    finally:
+        for sg in segs:
+            try:
+                os.remove(sg["path"])
+            except Exception:
+                pass
+    print(f"[DL] 分段下载完成并合并（{total / 1048576:.1f} MB，{len(segs)} 段）")
+    return True
+
+
+def _http_download(url, dest, progress=None, cancel=None, chunk=262144, timeout=30):
+    """单文件下载：断点续传（.part 续写）+ 进度回调 progress(done, total)。"""
+    tmp = dest + ".part"
+    done = os.path.getsize(tmp) if os.path.isfile(tmp) else 0
+    total_expected = _http_head_size(url)
+    if done and total_expected:
+        if done > total_expected:
+            # 断点文件比远端还大（异常残留）→ 丢掉重来，别指望服务端一定回 416
+            print("[MODEL] 断点文件异常（比远端大），丢弃重新下载")
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            done = 0
+        elif done >= total_expected:
+            # 上次已经下完（只是落盘那一步失败）→ 直接收尾，别再发一次 Range 请求
+            _finalize_download(tmp, dest)
+            return True
+    headers = {"User-Agent": _DOWNLOAD_UA}
+    if done:
+        headers["Range"] = f"bytes={done}-"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            resumed = (getattr(r, "status", 200) == 206)
+            if not resumed:          # 服务端忽略 Range → 从头写，旧 .part 作废
+                done = 0
+            try:
+                total = int(r.headers.get("Content-Length") or 0)
+            except Exception:
+                total = 0
+            if total and resumed:
+                total += done
+            mode = "ab" if resumed else "wb"
+            os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+            with open(tmp, mode) as f:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        f.flush()
+                        raise RuntimeError("已取消")
+                    buf = r.read(chunk)
+                    if not buf:
+                        break
+                    f.write(buf)
+                    done += len(buf)
+                    if progress:
+                        progress(done, total)
+    except urllib.error.HTTPError as e:
+        # 416/400/501：服务端不接受这个 Range（多半是 .part 比实际文件还大）
+        # → 丢掉旧进度重来，否则会一直 416 卡死
+        if getattr(e, "code", 0) in (400, 416, 501):
+            print(f"[MODEL] 续传被拒（HTTP {e.code}），丢弃断点重新下载")
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        raise
+    if total_expected and done < total_expected:
+        raise RuntimeError(f"下载不完整：{done}/{total_expected} 字节（下次会自动续传）")
+    _finalize_download(tmp, dest)
+    return True
+
+
+def _dl_tag(label):
+    """下载日志前缀：更新包打 [UPDATE]，其余（模型/组件）保持 [MODEL]，便于分开排查。"""
+    return "UPDATE" if "更新" in str(label or "") else "MODEL"
+
+
+def _emit_progress(progress, done, total, label=""):
+    """进度回调适配器：兼容 3 参数 (done,total,label) 与 2 参数 (done,total) 两种回调。"""
+    if not progress:
+        return
+    try:
+        progress(done, total, label)
+    except TypeError:
+        try:
+            progress(done, total)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+_HOST_SPEED = {}      # host → 抽样速度（B/s），同一批安装里复用，别每个文件都测一遍
+_HOST_SPEED_TS = 0.0
+_HOST_SPEED_TTL = 600.0
+# 下载项 label → (host, url)：记录**实际用上的**源，供日志/界面回显
+#  （label 形如 "Vosk 模型" / "libmpv" / "BGE onnx/model.onnx"，同时按首词存一份便于按组件查）
+_LAST_SOURCE = {}
+
+
+def _host_of(url):
+    try:
+        return urllib.parse.urlparse(url).netloc.lower()
+    except Exception:
+        return url
+
+
+def _pick_fastest(urls, sample=1536 << 10, timeout=7.0, progress=None, label="",
+                  skip_head=False):
+    """下载前先给候选源做一次 1MB 抽样测速，快的排前面（本机实测：GitHub 直连经常
+    十几秒连不上，而 SF / 代理能到 1~3MB/s，选错源会白等好几分钟）。
+    同一 host 10 分钟内复用上次结果；测速失败的源排最后但不会丢（可能只是不支持 Range）。
+
+    skip_head=True：跳过 HEAD 探测（更新包体积已知且必然 >256KB，HEAD 在慢代理上
+    本身就要等十几秒，纯属白耗时间）。"""
+    global _HOST_SPEED_TS
+    urls = [u for u in (urls or []) if u]
+    if len(urls) <= 1:
+        return urls
+    tag = _dl_tag(label)
+    now = time.time()
+    if now - _HOST_SPEED_TS > _HOST_SPEED_TTL:
+        _HOST_SPEED.clear()
+        _HOST_SPEED_TS = now
+    scored, todo = [], []
+    for u in urls:
+        sp = _HOST_SPEED.get(_host_of(u))
+        scored.append((sp, u)) if sp is not None else todo.append(u)
+    measured = False
+    if todo:
+        for i, u in enumerate(todo):
+            _emit_progress(progress, -1, 0, f"{label}测速 {i + 1}/{len(todo)}")
+            # 文件太小（<256KB）时一次 read 就 EOF，根本测不出速度 → 跳过，别把 -1 写进缓存
+            # （否则下一个大文件会复用这个假的 -1，等于没测速，源就是随机挑的）
+            sz = 0 if skip_head else _http_head_size(u)
+            if sz and sz < 256 * 1024:
+                print(f"[{tag}] 跳过测速（文件仅 {_human_size(sz)}，样本不足）  {_host_of(u)}")
+                scored.append((0.0, u))
+                continue
+            t_start, t_first, got = time.time(), None, 0
+            try:
+                req = urllib.request.Request(
+                    u, headers={"User-Agent": _DOWNLOAD_UA, "Range": f"bytes=0-{sample - 1}"})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    while True:
+                        buf = r.read(65536)
+                        if not buf:
+                            break
+                        # 计时从「收到第一个字节」开始：SF/GitHub 都有 302 跳镜像，
+                        # 连接开销是一次性的，算进去会把所有源都误判成龟速
+                        if t_first is None:
+                            t_first = time.time()
+                        got += len(buf)
+                        if got >= sample or time.time() - t_first > timeout:
+                            break
+                sp = got / max(time.time() - t_first, 1e-6) if t_first else -1.0
+                if t_first is None or got < 64 * 1024:
+                    sp = -1.0
+                if sp >= 0:
+                    print(f"[{tag}] 测速 {sp / 1048576:.2f} MB/s  {_host_of(u)}")
+                else:
+                    print(f"[{tag}] 测速失败（未取到有效数据）  {_host_of(u)}")
+            except Exception as e:
+                sp = -1.0
+                print(f"[{tag}] 测速失败 {_host_of(u)} → {type(e).__name__}: {e}")
+            _HOST_SPEED[_host_of(u)] = sp
+            scored.append((sp, u))
+            measured = True
+    scored.sort(key=lambda x: -x[0])
+    order = [u for _s, u in scored]
+    if measured and len(order) > 1:
+        print(f"[{tag}] {label}源优先级：" + " → ".join(_host_of(u) for u in order))
+    return order
+
+
+def _download_with_retry(urls, dest, progress=None, cancel=None, attempts=3, label="",
+                         pick=True, pick_skip_head=False, parts=1):
+    """多源 + 多次重试：先按测速结果给源排序，每个源最多 attempts 次，指数退避 1/2/4 秒。
+    parts>1 时先试分段并发，源不支持 Range 会自动回退单连接。
+    返回 (ok, 最后错误)。"""
+    urls = [u for u in (urls or []) if u]
+    tag = _dl_tag(label)
+    if pick and len(urls) > 1:
+        urls = _pick_fastest(urls, progress=progress, label=label, skip_head=pick_skip_head)
+    last = "无可用下载地址"
+    for url in urls:
+        for i in range(attempts):
+            if cancel is not None and cancel.is_set():
+                return False, "已取消"
+            try:
+                _emit_progress(progress, -1, 0, f"{label}第 {i + 1} 次尝试 · {_host_of(url)}")
+                done_ok = False
+                if parts and parts > 1:
+                    done_ok = _http_download_parts(url, dest, parts=parts,
+                                                   progress=progress, cancel=cancel)
+                if not done_ok:
+                    done_ok = _http_download(
+                        url, dest,
+                        lambda d, t, _l=label: _emit_progress(progress, d, t, _l),
+                        cancel)
+                if done_ok:
+                    _LAST_SOURCE[label] = (_host_of(url), url)
+                    _LAST_SOURCE[label.split(" ")[0]] = (_host_of(url), url)
+                    print(f"[{tag}] 最终下载源 {_host_of(url)}  （{label}）")
+                    return True, ""
+            except Exception as e:
+                last = f"{type(e).__name__}: {e}"
+                print(f"[{tag}] 下载失败（{i + 1}/{attempts}）{url} → {last}")
+            try:
+                time.sleep(min(2 ** i, 5))
+            except Exception:
+                pass
+    return False, last
+
+
+def _mpv_pkg_dirs():
+    """安装包内置的 mpv 压缩包目录（`mpv_pkg/`）。
+
+    打包时只塞 32MB 的 7z + 600KB 的 7zr.exe（而不是 119MB 的 dll），
+    首次启动本地解压即可，既省体积又不用联网。"""
+    out = []
+    for b in (_INTERNAL_DIR, _BASE_DIR, _SCRIPT_DIR):
+        if not b:
+            continue
+        d = os.path.join(b, _MPV_PKG_DIRNAME)
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _cpu_family_model():
+    """读注册表拿 CPU 家族/型号（Windows 唯一靠谱且不装依赖的路子）。
+
+    返回 (vendor, family, model)；读不到返回 ("", -1, -1)。
+    注册表里的都是十进制，例如 "Intel64 Family 6 Model 60 Stepping 3"。
+    """
+    if sys.platform != "win32":
+        return "", -1, -1
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            vendor = winreg.QueryValueEx(k, "VendorIdentifier")[0].strip()
+            ident = winreg.QueryValueEx(k, "Identifier")[0]
+        fam = int(re.search(r"Family\s+(\d+)", ident).group(1))
+        m = re.search(r"Model\s+(\d+)", ident)
+        model = int(m.group(1)) if m else -1
+        return vendor, fam, model
+    except Exception:
+        return "", -1, -1
+
+
+def _cpu_has_avx():
+    """系统是否开启了 AVX 状态（XSTATE_AVX=4）。探不到就按「有」处理（别瞎作废 dll）。"""
+    try:
+        _x = ctypes.windll.kernel32.GetEnabledXStateFeatures()
+        if _x is None:
+            return True
+        return bool(int(_x) & 4)
+    except Exception:
+        return True
+
+
+def _cpu_supports_avx2():
+    """这台机器能不能跑 x86_64-v3（AVX2）的 libmpv？
+
+    ❗**判断不了时一律按「不支持」处理**：误判成"支持"会让老机器在 LoadLibrary 阶段
+    直接 0xC000001D（非法指令）崩掉，连报错弹窗都来不及；而误判成"不支持"只是
+    换个通用版 dll，功能完全一样。
+    """
+    try:
+        vendor, fam, model = _cpu_family_model()
+        # 系统根本没开 AVX（XSTATE_AVX=4）→ 必定早于 AVX2
+        if not _cpu_has_avx():
+            return False
+        if not vendor or fam < 0:
+            return False
+        if "GenuineIntel" in vendor or "Intel" in vendor:
+            # Haswell（Family 6 Model 60，2013）起才有 AVX2
+            return (fam == 6 and model >= 60) or fam > 6
+        if "AMD" in vendor or "AuthenticAMD" in vendor:
+            # Zen（Family 0x17=23）以及 Excavator（Family 0x15=21 且 Model>=0x60=96）
+            return fam >= 23 or (fam == 21 and model >= 96)
+        return False
+    except Exception:
+        return False
+
+
+def _mpv_variant_ok(name):
+    """这个 7z 变体在当前 CPU 上能用吗？通用版（无 -v2/-v3）无条件可用。"""
+    n = (name or "").lower()
+    if "-v2-" in n or "-v3-" in n:
+        return _cpu_supports_avx2()
+    return True
+
+
+def _find_bundled_mpv_7z():
+    """在内置目录里找 mpv-dev-*.7z。
+
+    ❗**只认通用版 x86_64**（不带 -v2/-v3）：v3 需要 AVX2，老 CPU 一加载就是
+    0xC000001D 非法指令、进程直接死（2026-11-01 真机事故）。CPU 确认支持 AVX2
+    时才允许用 v2/v3 兜底。
+    """
+    for d in _mpv_pkg_dirs():
+        try:
+            if not os.path.isdir(d):
+                continue
+            names = [f for f in sorted(os.listdir(d))
+                     if f.startswith("mpv-dev-x86_64") and f.endswith(".7z")
+                     and os.path.getsize(os.path.join(d, f)) > 5 * 1024 * 1024]
+            for f in names:
+                if "-v2-" not in f and "-v3-" not in f:
+                    return os.path.join(d, f)
+            # 只有 v2/v3 的旧包：CPU 撑得住才用，否则宁可联网下通用版
+            for f in names:
+                if _cpu_supports_avx2():
+                    return os.path.join(d, f)
+        except Exception:
+            continue
+    return None
+
+
+def _find_7z_tool():
+    for name in ("7z.exe", "7za.exe", "7zr.exe"):
+        p = shutil.which(name)
+        if p:
+            return p
+        # 程序目录 / 安装包内置目录里也可能直接带了一份
+        for base in [_BASE_DIR] + _mpv_pkg_dirs():
+            for cand in (os.path.join(base, name),
+                         os.path.join(base, "_tools", name)):
+                if os.path.isfile(cand):
+                    return cand
+    return None
+
+
+def _ensure_7z_tool(progress=None, cancel=None):
+    """解压 7z 需要外部工具：优先系统里的 7-Zip，没有就下一个独立版 7zr.exe（600KB）。"""
+    tool = _find_7z_tool()
+    if tool:
+        return tool
+    dest = os.path.join(get_model_root(), "_tools", "7zr.exe")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    ok, err = _download_with_retry(_7Z_TOOL_URLS, dest, progress, cancel, attempts=2,
+                                   label="解压工具")
+    if not ok:
+        raise RuntimeError(f"无法获取 7z 解压工具（{err}）")
+    return dest
+
+
+def _mpv_sf_urls():
+    """SourceForge（mpv 官方 Windows 构建）上最新的 mpv-dev 7z。
+
+    RSS 里第一条就是最新文件名；拿不到就用写死的那一版（SF 不清历史文件，永远有效）。
+    ❗只取**通用版 x86_64**（-v3 需要 AVX2，老 CPU 加载即 0xC000001D 崩溃）。
+    """
+    pat = r"(mpv-dev-" + _MPV_VARIANT + r"-\d{8}-git-[0-9a-f]+\.7z)"
+    try:
+        req = urllib.request.Request(_MPV_SF_RSS, headers={"User-Agent": _DOWNLOAD_UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            txt = r.read().decode("utf-8", "ignore")
+        m = re.search(pat, txt)
+        if m:
+            return [_MPV_SF_DL.format(name=m.group(1))]
+    except Exception as e:
+        print(f"[MODEL] 查询 SourceForge 最新版失败：{e}")
+    return [_MPV_SF_DL.format(name=_MPV_SF_FALLBACK_NAME)]
+
+
+def _mpv_asset_urls():
+    """候选直链（顺序无所谓，下载前会按实测速度重排）：
+    SourceForge 官方 → GitHub 代理 → GitHub 直连。"""
+    urls = list(_mpv_sf_urls())
+    gh = None
+    try:
+        req = urllib.request.Request(_MPV_RELEASES_API, headers={"User-Agent": _DOWNLOAD_UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        for rel in data:
+            for a in rel.get("assets", []) or []:
+                name = str(a.get("name", ""))
+                if name.startswith("mpv-dev-" + _MPV_VARIANT + "-") and name.endswith(".7z"):
+                    gh = a.get("browser_download_url")
+                    break
+            if gh:
+                break
+    except Exception as e:
+        print(f"[MODEL] 查询 GitHub Release 失败：{e}")
+    if gh:
+        urls.append(gh)
+        urls.extend(p + gh for p in _MPV_GH_PROXIES)
+    # CPU 确认支持 AVX2 时，把 v3 版也列进候选（解码快一点，失败也不致命）
+    if _cpu_supports_avx2() and _MPV_VARIANT == "x86_64":
+        urls.append(_MPV_SF_DL.format(name=_MPV_SF_FALLBACK_NAME_V3))
+    return urls
+
+
+def _install_mpv(progress=None, cancel=None):
+    root = get_model_root()
+    work = os.path.join(root, "_dl_mpv")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, exist_ok=True)
+    arch = os.path.join(work, "mpv-dev.7z")
+    bundled = _find_bundled_mpv_7z()
+    if bundled:
+        # 安装包里带了压缩包 → 纯本地解压，不联网（32MB 的包 vs 119MB 的 dll，省体积）
+        if progress:
+            _emit_progress(progress, 1, 1, "使用安装包内置压缩包（无需联网）")
+        print(f"[MODEL] 使用内置 mpv 压缩包：{bundled}")
+        print(f"[MODEL] 最终下载源 安装包内置  （libmpv）")
+        _LAST_SOURCE["libmpv"] = ("安装包内置", bundled)
+        arch = bundled
+    else:
+        ok, err = _download_with_retry(_mpv_asset_urls(), arch, progress, cancel, label="libmpv")
+        if not ok:
+            raise RuntimeError(f"下载失败：{err}")
+    if progress:
+        _emit_progress(progress, -1, 0, "准备解压工具")
+    tool = _ensure_7z_tool(progress, cancel)
+    if progress:
+        _emit_progress(progress, -1, 0, "解压 libmpv-2.dll")
+    subprocess.run([tool, "x", "-bso0", "-bsp0", "-y", f"-o{work}", arch, "libmpv-2.dll"],
+                   check=True, timeout=900,
+                   creationflags=0x08000000 if sys.platform == "win32" else 0)
+    found = None
+    for r, _d, files in os.walk(work):
+        if "libmpv-2.dll" in files:
+            found = os.path.join(r, "libmpv-2.dll")
+            break
+    if not found or os.path.getsize(found) < 20 * 1024 * 1024:
+        raise RuntimeError("解压后未找到有效的 libmpv-2.dll")
+    target = component_dir("mpv")
+    os.makedirs(target, exist_ok=True)
+    shutil.copy2(found, os.path.join(target, "libmpv-2.dll"))
+    # ❗Vulkan loader 必须和 libmpv-2.dll 同目录（20260808 起的构建硬导入 vulkan-1.dll）。
+    #   联网下载 / 内置包两种安装路径都要补，否则没显卡驱动的机器装完照样加载失败。
+    _ensure_vulkan_loader(target)
+    # 记下来源变体：下次启动时据此判断这份 dll 会不会是「CPU 跑不了的 v2/v3」
+    try:
+        with open(_mpv_marker_path(target), "w", encoding="utf-8") as f:
+            f.write(os.path.basename(arch))
+    except Exception:
+        pass
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"[MODEL] mpv 安装完成：{os.path.join(target, 'libmpv-2.dll')}")
+
+
+def _install_vosk(progress=None, cancel=None):
+    root = get_model_root()
+    work = os.path.join(root, "_dl_vosk")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, exist_ok=True)
+    arch = os.path.join(work, "vosk.zip")
+    ok, err = _download_with_retry(VOSK_MODEL_ZIP_URLS, arch, progress, cancel, label="Vosk 模型")
+    if not ok:
+        raise RuntimeError(f"下载失败：{err}")
+    if progress:
+        _emit_progress(progress, -1, 0, "解压模型")
+    ex = os.path.join(work, "extracted")
+    with zipfile.ZipFile(arch) as z:
+        z.extractall(ex)
+    src = None
+    for r, _d, files in os.walk(ex):
+        if "final.mdl" in files and os.path.basename(r) == "am":
+            src = os.path.dirname(r)      # am/ 的上一层即模型根目录
+            break
+    if not src:
+        raise RuntimeError("压缩包里没有找到模型（am/final.mdl）")
+    target = component_dir("vosk")
+    if os.path.isdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+    shutil.move(src, target)
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"[MODEL] Vosk 模型安装完成：{target}")
+
+
+def _install_bge(progress=None, cancel=None):
+    target = component_dir("bge")
+    os.makedirs(target, exist_ok=True)
+    # 先按首个可用源估总体积，让进度条有分母
+    sizes = {}
+    for rel in _BGE_FILES:
+        sizes[rel] = _http_head_size(f"{_BGE_HF_HOSTS[0]}/{_BGE_REPO}/resolve/main/{rel}") or 0
+    total = sum(sizes.values())
+    done_base = 0
+    for idx, rel in enumerate(_BGE_FILES):
+        dest = os.path.join(target, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        urls = [f"{h}/{_BGE_REPO}/resolve/main/{rel}" for h in _BGE_HF_HOSTS]
+        base = done_base
+        cur = sizes.get(rel, 0)
+
+        def cb(d, t, _rel=rel, _base=base, _cur=cur, _idx=idx):
+            if not progress:
+                return
+            got = _base + (d if d > 0 else 0)
+            if _cur:
+                progress(got, total, f"BGE 模型 {_idx + 1}/{len(_BGE_FILES)}")
+            else:
+                progress(_base, total, f"BGE 模型 {_idx + 1}/{len(_BGE_FILES)}")
+
+        ok, err = _download_with_retry(urls, dest, cb, cancel, label=f"BGE {rel}")
+        if not ok:
+            raise RuntimeError(f"下载 {rel} 失败：{err}")
+        done_base += os.path.getsize(dest) if os.path.isfile(dest) else cur
+    # ❗只保留一份：fastembed 认根目录的 model_optimized.onnx，
+    #   把刚下载的 onnx/model.onnx 直接移动过去（旧版 copy2 会留下两份共 252MB）。
+    if progress:
+        _emit_progress(progress, -1, 0, "整理模型文件")
+    _bge_consolidate(target)
+    print(f"[MODEL] BGE 模型安装完成：{target}")
+
+
+def install_component(key, progress=None, cancel=None):
+    """下载并安装一个组件。progress(done,total,label)，done=-1 表示"阶段提示/无进度"。
+    返回 (ok, 说明)。安装完立即做一次状态校验，校验不过视为失败。"""
+    fn = {"vosk": _install_vosk, "bge": _install_bge, "mpv": _install_mpv}.get(key)
+    if fn is None:
+        return False, f"未知组件：{key}"
+    before = dict(_LAST_SOURCE)          # 装完对比：这次新增了哪些源 → 回显给用户
+    try:
+        fn(progress, cancel)
+        refresh_runtime_paths()
+        st = component_status(key)
+        if not st["ok"]:
+            return False, "安装完成但校验未通过，可重试或手动放置"
+        hosts = []
+        for lb, (h, _u) in _LAST_SOURCE.items():
+            if lb not in before and h not in hosts:
+                hosts.append(h)
+        if hosts:
+            src = "、".join(hosts)
+            print(f"[MODEL] {COMPONENT_META[key]['name']} 最终下载源：{src}")
+            return True, f"安装完成（来源 {src}）"
+        return True, "安装完成"
+    except Exception as e:
+        print(f"[MODEL] 组件 {key} 安装失败：{type(e).__name__}: {e}")
+        return False, f"{type(e).__name__}: {e}"
+
 
 # ------------------ TTS 工具（每次创建独立引擎）------------------
 # 优先使用 edge-tts（微软神经网络语音，自然、有停顿、听得清）；
@@ -841,38 +2621,44 @@ def tts_speak_blocking(text, stop_event=None):
 
 # ------------------ 工具函数 ------------------
 def levenshtein_wer(ref, hyp):
-    ref_words = ref.lower().split()
-    hyp_words = hyp.lower().split()
-    n = len(ref_words)
-    if n == 0:
-        return 0.0 if len(hyp_words) == 0 else 1.0
-    dp = [[0] * (len(hyp_words) + 1) for _ in range(n + 1)]
-    for i in range(n + 1):
+    """A 段模仿朗读：词级 WER，原文与转写走同一套归一化（见 _norm_words_for_a）。
+
+    denom = max(len(ref), len(hyp))：避免 hyp 多吐词（重复读、结巴、Vosk 误插）
+    时 wer>1 被 clamp 成 0 分。识别失败 / 原文为空仍记 0 分。
+    """
+    ref_words = _norm_words_for_a(ref)
+    hyp_words = _norm_words_for_a(hyp)
+    m, k = len(ref_words), len(hyp_words)
+    if m == 0:
+        return 1.0, 0.0
+    dp = [[0] * (k + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
         dp[i][0] = i
-    for j in range(len(hyp_words) + 1):
+    for j in range(k + 1):
         dp[0][j] = j
-    for i in range(1, n + 1):
-        for j in range(1, len(hyp_words) + 1):
+    for i in range(1, m + 1):
+        for j in range(1, k + 1):
             cost = 0 if ref_words[i - 1] == hyp_words[j - 1] else 1
             dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
-    wer = dp[n][len(hyp_words)] / n
-    return wer, 1.0 - wer
+    denom = max(m, k)
+    wer = dp[m][k] / denom
+    return wer, max(0.0, min(1.0, 1.0 - wer))
 
 def jaccard_similarity(text1, text2):
-    set1 = set(text1.lower().split())
-    set2 = set(text2.lower().split())
+    set1 = set(_norm_words(text1))
+    set2 = set(_norm_words(text2))
     if not set1 and not set2:
         return 1.0
     return len(set1 & set2) / len(set1 | set2)
 
 
 def _cosine01(a, b):
-    """两向量的余弦相似度，归一化到 [0, 1]（BGE 原始值约 [-1,1]，映射到 (x+1)/2）。"""
+    """两向量的余弦相似度 → 校准到 [0, 1]（见 _bge_score）。"""
     dot = np.dot(a, b)
     na, nb = np.linalg.norm(a), np.linalg.norm(b)
     if na == 0 or nb == 0:
         return 0.0
-    return max(0.0, min(1.0, (dot / (na * nb) + 1.0) / 2.0))
+    return _bge_score(dot / (na * nb))
 
 
 def _partC_point_scores(recognized, key_points_str, embedder):
@@ -892,7 +2678,7 @@ def _partC_point_scores(recognized, key_points_str, embedder):
     points = [p.strip() for p in key_points_str.split(',') if p.strip()]
     if not points:
         return [], False
-    if not recognized.strip():
+    if not recognized.strip() or _is_failed_recognition(recognized):
         return [0.0] * len(points), False
     hyp_words = recognized.lower().split()
     # 识别文本的滑动窗口（40 词窗、步长 20）
@@ -916,7 +2702,7 @@ def _partC_point_scores(recognized, key_points_str, embedder):
 
     scores = []
     for idx, p in enumerate(points):
-        pw = [w for w in p.lower().split() if w]
+        pw = _norm_words(p)
         if not pw:
             scores.append(0.0)
             continue
@@ -947,7 +2733,12 @@ def recognize_audio_file(filepath, model):
     try:
         if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != SAMPLE_RATE:
             return "[格式不符]"
-        rec = KaldiRecognizer(model, SAMPLE_RATE)
+        try:
+            from vosk import KaldiRecognizer as _KR
+        except Exception as e:
+            print(f"[VOSK] KaldiRecognizer 导入失败: {e}")
+            return ""
+        rec = _KR(model, SAMPLE_RATE)
         result_text = ""
         while True:
             data = wf.readframes(4000)
@@ -985,6 +2776,98 @@ def _partB_slots_as_ordered(partB_raw):
     return b3, b5
 
 
+def _answer_refs(item):
+    """取一题的「标准答案」列表（2026-11-06 起支持一题多个可接受答案）。
+
+    新包：hidden_answers = [答案1, 答案2, ...]，同时仍写 hidden_answer = 答案1，
+          这样旧版 SoloTalk / 手机端只读单条字段时也能正常批改。
+    旧包：只有 hidden_answer 字符串 → 兜底成单元素列表。
+    去重并保留顺序，空字符串直接丢掉。
+    """
+    if not isinstance(item, dict):
+        return []
+    refs = []
+    extra = item.get("hidden_answers")
+    if isinstance(extra, (list, tuple)):
+        for x in extra:
+            s = str(x or "").strip()
+            if s and s not in refs:
+                refs.append(s)
+    elif isinstance(extra, str) and extra.strip():
+        refs.append(extra.strip())
+    legacy = str(item.get("hidden_answer") or "").strip()
+    if legacy and legacy not in refs:
+        refs.insert(0, legacy)
+    return refs
+
+
+def _answer_refs_text(item):
+    """详情页展示用：单条原样，多条编号+换行。"""
+    refs = _answer_refs(item)
+    if len(refs) <= 1:
+        return refs[0] if refs else ""
+    return "\n".join(f"{i + 1}. {r}" for i, r in enumerate(refs))
+
+
+def _answer_refs_html(item):
+    """打印/导出 HTML 版：单条原样，多条编号 + <br>。"""
+    refs = _answer_refs(item)
+    if len(refs) <= 1:
+        return _esc(refs[0] if refs else "")
+    return "<br>".join(_esc(f"{i + 1}. {r}") for i, r in enumerate(refs))
+
+
+def _partB_ref_similarity(refs, hyp, bge, has_rec):
+    """多条标准答案 → 逐条算相似度取最大值（最贴近的那条算分）。"""
+    if not has_rec or _is_failed_recognition(hyp):
+        return 0.0
+    if not refs:
+        return jaccard_similarity("", hyp)
+    best = 0.0
+    for ref in refs:
+        if bge and hyp.strip():
+            s = _embedding_cosine_similarity(ref, hyp, bge)
+        else:
+            s = jaccard_similarity(ref, hyp)
+        if s > best:
+            best = s
+    return best
+
+
+def _resolve_rec_path(p):
+    """历史里存的录音路径 → 现在的真实位置。
+
+    旧版 history JSON 存的是相对路径（`recordings/<包名>/x.wav`），且相对的是
+    程序目录；11-14 起数据根可能重定向到 %LOCALAPPDATA%（Program Files 安装），
+    所以相对路径依次在 _DATA_DIR / _BASE_DIR 下找，找不到就返回 _DATA_DIR 下的
+    预期位置（让报错信息里显示的是新规范路径）。绝对路径原样返回。
+    """
+    if not p or not isinstance(p, str) or os.path.isabs(p):
+        return p
+    for base in (_DATA_DIR, _BASE_DIR):
+        q = os.path.join(base, p)
+        if os.path.exists(q):
+            return q
+    return os.path.join(_DATA_DIR, p)
+
+
+def _resolve_recs(recs):
+    """对 recordings dict 做整树路径解析（str 递归 / dict 递归 / list 逐项）。"""
+    if not isinstance(recs, dict):
+        return recs or {}
+    out = {}
+    for k, v in recs.items():
+        if isinstance(v, str):
+            out[k] = _resolve_rec_path(v)
+        elif isinstance(v, dict):
+            out[k] = _resolve_recs(v)
+        elif isinstance(v, list):
+            out[k] = [_resolve_rec_path(x) if isinstance(x, str) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
 def evaluate_recordings(recs, pkg, model, existing_eval=None, selection=None,
                         progress_cb=None):
     """对一份录音（recordings 字典）做离线批改，返回 eval_result。
@@ -1005,6 +2888,7 @@ def evaluate_recordings(recs, pkg, model, existing_eval=None, selection=None,
                    调用一次，用于后台线程上报进度（step 从 1 起，total 为本次批改总槽位数）。
                    为 None 时退化为无进度上报。"""
     eval_result = dict(existing_eval) if existing_eval else {}
+    recs = _resolve_recs(recs)   # ❗旧相对路径在重定向数据根下也能找到
     _all = (selection is None)
 
     # 槽位展开 + 进度统计（供后台批改线程上报；progress_cb=None 时退化为无进度）
@@ -1046,7 +2930,10 @@ def evaluate_recordings(recs, pkg, model, existing_eval=None, selection=None,
         _tick("Part A 模仿朗读")
         if recs.get('partA'):
             hyp = recognize_audio_file(recs['partA'], model)
-            wer, acc = levenshtein_wer(pkg.partA_hidden_text, hyp)
+            if _is_failed_recognition(hyp):
+                wer, acc = 1.0, 0.0
+            else:
+                wer, acc = levenshtein_wer(pkg.partA_hidden_text, hyp)
             eval_result['partA'] = {'recognized': hyp, 'wer': wer, 'accuracy': acc}
         else:
             eval_result['partA'] = {'recognized': '', 'wer': 1.0, 'accuracy': 0.0}
@@ -1059,12 +2946,9 @@ def evaluate_recordings(recs, pkg, model, existing_eval=None, selection=None,
     for i, rec in enumerate(b3):
         if _all or (sel3 and sel3.get(i)):
             _tick(f"Part B 三问 {i+1}")
-            ref = pkg.partB_three_questions[i].get('hidden_answer', '') if i < n3 else ''
+            refs = _answer_refs(pkg.partB_three_questions[i]) if i < n3 else []
             hyp = recognize_audio_file(rec, model) if rec else ""
-            if bge and rec and ref.strip() and hyp.strip():
-                sim = _embedding_cosine_similarity(ref, hyp, bge)
-            else:
-                sim = jaccard_similarity(ref, hyp) if rec else 0.0
+            sim = _partB_ref_similarity(refs, hyp, bge, bool(rec))
             new3.append({'recognized': hyp, 'similarity': sim})
         else:
             new3.append(old3[i] if i < len(old3) else {'recognized': '', 'similarity': 0.0})
@@ -1076,12 +2960,9 @@ def evaluate_recordings(recs, pkg, model, existing_eval=None, selection=None,
     for i, rec in enumerate(b5):
         if _all or (sel5 and sel5.get(i)):
             _tick(f"Part B 五答 {i+1}")
-            ref = pkg.partB_five_answers[i].get('hidden_answer', '') if i < n5 else ''
+            refs = _answer_refs(pkg.partB_five_answers[i]) if i < n5 else []
             hyp = recognize_audio_file(rec, model) if rec else ""
-            if bge and rec and ref.strip() and hyp.strip():
-                sim = _embedding_cosine_similarity(ref, hyp, bge)
-            else:
-                sim = jaccard_similarity(ref, hyp) if rec else 0.0
+            sim = _partB_ref_similarity(refs, hyp, bge, bool(rec))
             new5.append({'recognized': hyp, 'similarity': sim})
         else:
             new5.append(old5[i] if i < len(old5) else {'recognized': '', 'similarity': 0.0})
@@ -1316,7 +3197,7 @@ def grade_with_progress(parent, recs, pkg, vosk_model,
 
     worker.wait(5000)
     if _err[0] is not None:
-        QMessageBox.warning(parent, "批改失败",
+        FluentMessageDialog.warning(parent, "批改失败",
                             f"批改过程出错：{_err[0]}\n录音已保存，稍后可重新批改。")
         return None
     return _result.get('ev')
@@ -1345,12 +3226,23 @@ def _open_package_zip(path):
     return data, temp_dir, base_dir
 
 
+def _situation_image_arcname(path):
+    """情景介绍图片在 .solo 包里的归档名（固定名，避免和音频/视频同名冲突）。
+
+    to_dict() 与写包必须算同一个名字，否则打开包时按 basename 找不到文件。
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"):
+        ext = ".png"
+    return "situation_image" + ext
+
+
 # ------------------ 数据模型 ------------------
 class SoloPackage:
     def __init__(self):
         self.meta = {
             "name": "Untitled",
-            "version": "2.4",
+            "version": "2.8",
             "created": datetime.datetime.now().isoformat(),
             "author": "",
             "anonymous": False
@@ -1358,13 +3250,16 @@ class SoloPackage:
         self.partA_video_path = None
         self.partA_hidden_text = ""
         self.partB_situation = ""
+        self.partB_situation_image = None  # 情景介绍图片（可选）：练习时优先显示图片
         self.partB_listening_text = ""
         self.partB_listening_audio = None   # 听力文本：可选音频文件（绝对路径）
         self.partB_three_questions = []
         self.partB_five_answers = []
         self.partC_summary = ""
         self.partC_keywords = ""
-        self.partC_source_type = "tts"
+        # ❗2026-11-01 起新建题目包默认「上传音频文件」（用户习惯直接用现成录音），
+        #   旧的 .solo 包按自身 source_type 读，不受影响（见 from_dict）。
+        self.partC_source_type = "audio"
         self.partC_tts_text = ""
         self.partC_audio_path = None
         self.partC_key_points = ""
@@ -1378,6 +3273,8 @@ class SoloPackage:
             },
             "partB": {
                 "situation": self.partB_situation,
+                "situation_image": (_situation_image_arcname(self.partB_situation_image)
+                                    if self.partB_situation_image else None),
                 "listening_text": self.partB_listening_text,
                 "listening_audio": os.path.basename(self.partB_listening_audio) if self.partB_listening_audio else None,
                 "three_questions": [
@@ -1407,6 +3304,9 @@ class SoloPackage:
             self.partA_video_path = os.path.join(base_dir, pa["video"])
         pb = data.get("partB", {})
         self.partB_situation = pb.get("situation", "")
+        _si = pb.get("situation_image")
+        self.partB_situation_image = (
+            os.path.join(base_dir, _si) if _si and base_dir else None)
         self.partB_listening_text = pb.get("listening_text", "")
         if pb.get("listening_audio") and base_dir:
             self.partB_listening_audio = os.path.join(base_dir, pb["listening_audio"])
@@ -1421,7 +3321,9 @@ class SoloPackage:
         pc = data.get("partC", {})
         self.partC_summary = pc.get("summary", "")
         self.partC_keywords = pc.get("keywords", "")
-        self.partC_source_type = pc.get("source_type", "tts")
+        # 旧包可能没有 source_type 字段 → 按有没有 audio 推断，别一律当 tts
+        self.partC_source_type = pc.get("source_type") or (
+            "audio" if pc.get("audio") else "tts")
         self.partC_tts_text = pc.get("tts_text", "")
         if pc.get("audio") and base_dir:
             self.partC_audio_path = os.path.join(base_dir, pc["audio"])
@@ -1435,6 +3337,7 @@ class SoloPackage:
             self.partA_hidden_text = ""
         if "B" not in parts:
             self.partB_situation = ""
+            self.partB_situation_image = None
             self.partB_listening_text = ""
             self.partB_listening_audio = None
             self.partB_three_questions = []
@@ -1442,7 +3345,7 @@ class SoloPackage:
         if "C" not in parts:
             self.partC_summary = ""
             self.partC_keywords = ""
-            self.partC_source_type = "tts"
+            self.partC_source_type = "audio"
             self.partC_tts_text = ""
             self.partC_audio_path = None
             self.partC_key_points = ""
@@ -1461,7 +3364,10 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"SoloTalk {APP_VERSION} - 单机版听说模考编辑器")
-        self.setMinimumSize(1024, 700)
+        # ❗11-14 用户反馈「主窗口能不能宽小一点」：实测各页面自然 sizeHint
+        #   最大只有 774px，1024 的最小宽度完全是把窗口硬撑出来的，练习页
+        #   视频区因此被拉得远宽于 16:9 → mpv 左右填黑。收到 960 并给默认尺寸。
+        self.setMinimumSize(960, 700)
 
         # 窗口图标（打包后图标可能在 _internal/ 下）
         _icon_path = _resolve_resource_file("xixi.ico")
@@ -1493,13 +3399,22 @@ class MainWindow(QMainWindow):
         self.central.addWidget(self.more_page)
         self.central.setCurrentWidget(self.home_page)
 
-        # 启动后静默检查更新（后台线程，不阻塞 UI）；仅提示，不自动下载
+        # 拖入 .solo / .zip：整窗给「松开即可添加」的动画回应（见 _DropHintOverlay）。
+        # 真正收 drop 的是本窗口；蒙层只是视觉层，不参与命中测试。
+        self.setAcceptDrops(True)
+        self._drop_overlay = _DropHintOverlay(self)
+        self._drop_overlay.setGeometry(self.rect())
+
+        # 启动后静默检查更新（后台线程，不阻塞 UI）；发现新版才弹框，由用户决定是否更新
         # 可在「更多 → 更新&下载地址」取消勾选「启动时自动检查更新」
+        # 顺手清掉已装完的旧安装包（包版本 <= 当前版本），保留「已下载未安装」的更高版本
+        QTimer.singleShot(5000, _cleanup_old_update_pkgs)
         if self.settings.get("auto_check_update", True):
             QTimer.singleShot(1500, self._check_update)
         else:
             print("[UPDATE] 已按用户设置跳过启动自动检查更新")
 
+        self.resize(960, 720)
         self.show()
 
     def set_ui_font(self, family):
@@ -1518,7 +3433,7 @@ class MainWindow(QMainWindow):
 
     def go_to(self, page):
         # 保险：离开练习页面前，先彻底停止视频并解绑嵌入窗口。
-        # 否则承载 VLC 视频的原生窗口可能残留在其它页面之上，导致「未响应」/点击穿透。
+        # 否则承载 mpv 视频的原生窗口可能残留在其它页面之上，导致「未响应」/点击穿透。
         try:
             if page is not self.practice_page and self.central.currentWidget() is self.practice_page:
                 self.practice_page._stop_video()
@@ -1526,16 +3441,164 @@ class MainWindow(QMainWindow):
             pass
         self.central.setCurrentWidget(page)
 
+    # ---------------- 拖入题目包（.solo / .zip） ----------------
+    _DROP_EXTS = (".solo", ".zip")
+    _DROP_OK_TITLE = "松开即可添加题目包"
+    _DROP_BAD_TITLE = "这里只收题目包"
+    _DROP_BAD_SUB = "只支持 .solo / .zip 题目包，其它文件请用「练习 → 选择题目包」打开"
+
+    @classmethod
+    def _dropped_packages(cls, mime):
+        """从拖放数据里挑出**真实存在**的题目包路径（多个全收，实际只开第一个）。"""
+        out = []
+        if mime is None or not mime.hasUrls():
+            return out
+        for u in mime.urls():
+            try:
+                p = u.toLocalFile()
+            except Exception:
+                continue
+            if p and p.lower().endswith(cls._DROP_EXTS) and os.path.isfile(p):
+                out.append(os.path.abspath(p))
+        return out
+
+    def _drop_block_reason(self):
+        """当前状态不适合再开新包时返回原因；空串 = 可以放。"""
+        try:
+            if (self.central.currentWidget() is self.practice_page
+                    and getattr(self.practice_page, "_exam_active", False)):
+                return "正在练习 / 模考中，请先结束本次练习，再打开新的题目包。"
+        except Exception:
+            pass
+        return ""
+
+    def _drop_state(self, mime):
+        """→ (包路径列表, 是否可投放, 提示三元组或 None)
+
+        三种情况：可以放 / 拖的是题目包但现在不能放 / 拖的根本不是题目包。
+        """
+        pkgs = self._dropped_packages(mime)
+        reason = self._drop_block_reason() if pkgs else ""
+        if pkgs and not reason:
+            # 副标题带上文件名：拖多个进来时也能确认"要打开的是哪一个"
+            name = os.path.basename(pkgs[0])
+            if len(name) > 40:
+                name = name[:39] + "…"
+            more = f"（另有 {len(pkgs) - 1} 个未处理）" if len(pkgs) > 1 else ""
+            sub = f"{name}{more}\n松手后可选择练习、模考、专项训练或编辑"
+            return pkgs, True, (True, self._DROP_OK_TITLE, sub)
+        if reason:
+            return pkgs, False, (False, "先结束当前练习", reason)
+        if mime is not None and mime.hasUrls():
+            return [], False, (False, self._DROP_BAD_TITLE, self._DROP_BAD_SUB)
+        return [], False, None
+
+    def dragEnterEvent(self, event):
+        pkgs, ok, hint = self._drop_state(event.mimeData())
+        if hint is None:
+            event.ignore()
+            return
+        self._drop_overlay.show_hint(*hint)
+        if ok:
+            event.acceptProposedAction()
+        else:
+            # ❗不接受也要 accept()：否则 Qt 之后不再投递 dragMove / dragLeave，
+            #   蒙层就永远收不到"移出"，卡在屏幕上。用 IgnoreAction 让光标保持"禁止"。
+            event.accept()
+            event.setDropAction(Qt.IgnoreAction)
+
+    def dragMoveEvent(self, event):
+        pkgs, ok, hint = self._drop_state(event.mimeData())
+        if hint is None:
+            event.ignore()
+            return
+        self._drop_overlay.show_hint(*hint)   # 幂等：状态没变不会重启动画
+        if ok:
+            event.acceptProposedAction()
+        else:
+            event.accept()
+            event.setDropAction(Qt.IgnoreAction)
+
+    def dragLeaveEvent(self, event):
+        self._drop_overlay.hide_hint()
+        event.accept()
+
+    def dropEvent(self, event):
+        pkgs, ok, hint = self._drop_state(event.mimeData())
+        self._drop_overlay.hide_hint()
+        if not ok:
+            event.ignore()
+            if hint is not None:
+                FluentMessageDialog.warning(self, hint[1], hint[2].replace("\n", " "))
+            return
+        event.acceptProposedAction()
+        path = pkgs[0]
+        print(f"[DROP] 拖入题目包: {path}"
+              + (f"（另有 {len(pkgs) - 1} 个未处理）" if len(pkgs) > 1 else ""))
+        # 等蒙层淡完（130ms）再弹四选一，否则对话框会把淡出动画切成两半
+        QTimer.singleShot(110, lambda p=path: self.open_package_from_path(p))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        ov = getattr(self, "_drop_overlay", None)
+        if ov is not None:
+            ov.setGeometry(self.rect())
+
+    def open_package_from_path(self, path):
+        """拖入 / 文件关联（双击 .solo）共用入口：四选一 → 分流。
+
+        与 `main()` 里处理 `sys.argv` 的那段完全同一条链路，避免两处逻辑跑偏。
+        """
+        if not path or not os.path.isfile(path):
+            FluentMessageDialog.warning(self, "打开失败", f"找不到题目包文件：\n{path}")
+            return
+        dlg = PackageOpenDialog(self, path)
+        dlg.exec_()
+        key = dlg.clicked_key
+        if key == "practice":
+            self.home_page.load_and_start("practice", path=path)
+        elif key == "exam":
+            self.home_page.load_and_start("exam", path=path)
+        elif key == "special":
+            # 专项：load_and_start 内部先弹 SpecialPartsDialog 选 A/B/C 篇目再裁剪
+            self.home_page.load_and_start("special", path=path)
+        elif key == "edit":
+            self.go_to(self.editor_page)
+            self.editor_page.open_package(path=path)
+        # 取消 / 直接关窗 → 停在当前页，不加载题目包
+
     def closeEvent(self, event):
         # 如果当前在练习页面且考试中，需确认中途退出
         if self.central.currentWidget() == self.practice_page:
             if not self.practice_page.request_exit():
                 event.ignore()
                 return
+        # 释放播放后端（mpv 需显式 stop + terminate + 置 None，否则进程退出可能卡住）
+        try:
+            self.practice_page.release_player()
+        except Exception:
+            pass
+        # 详情页「原文回放」的独立 mpv 实例也要断开（stop + 断引用，不 terminate）
+        try:
+            _replay_shutdown()
+        except Exception:
+            pass
+        # 时长探测用的独立 mpv 实例（不释放会占着 libmpv dll，安装包覆盖时被占用）
+        try:
+            _shutdown_mpv()
+        except Exception:
+            pass
+        # ❗自动更新：必须在清理完播放器之后再拉起安装器 —— 它要覆盖 exe 和 mpv dll，
+        #   而这段 cmd 会先等本进程退出，所以启动动作放在 accept() 前一刻最稳。
+        pending = getattr(self, "_pending_install", "")
+        if pending:
+            self._pending_install = ""
+            self._launch_installer(pending)
         event.accept()
 
     def _check_update(self, manual=False):
-        """后台检查更新（不自动下载/安装）。
+        """后台检查更新。发现新版本时弹框，由用户选「立即更新」（自动下载 → 打开安装向导）
+        或「前往下载」（浏览器手动下）。
 
         manual=False：启动时自动检查 —— 仅「有新版」弹提示框，其余静默。
         manual=True ：用户点「检查更新」—— 无论结果（有新版本 / 已是最新 / 检查失败）
@@ -1562,7 +3625,7 @@ class MainWindow(QMainWindow):
         FluentMessageDialog(
             self, "检查更新",
             f"当前已是最新版本 SoloTalk {APP_VERSION}。",
-            informative="发现新版本时会提示你前往发布页手动下载。",
+            informative="发现新版本时可直接点「立即更新」自动下载安装，也可以前往发布页手动下载。",
             icon=D_ICON_OK, icon_color="#4CAF50",
             buttons=(("好的", "primary", "ok"),)).exec_()
 
@@ -1580,16 +3643,25 @@ class MainWindow(QMainWindow):
             buttons=(("知道了", "primary", "ok"),)).exec_()
 
     def show_update_dialog(self, info):
-        """展示「发现新版本」对话框，提供前往下载链接（外部浏览器打开）。"""
+        """展示「发现新版本」对话框。
+
+        三种出路：稍后提醒 / 前往发布页手动下载 / **一键自动更新**（下载安装包 →
+        校验 → 打开安装向导 → 装完自动重启）。自动更新只在打包版（frozen）且 version.json
+        给了 `setup_url` 时出现；源码运行或老 version.json 自动退化成手动下载。
+        """
         self._updater_manual = False   # 已有结果，清掉手动提示标志
-        print(f"[UPDATE] 弹出更新提示对话框（新版本 {info.get('version', '')}）")
+        ver = str(info.get("version", ""))
+        print(f"[UPDATE] 弹出更新提示对话框（新版本 {ver}）")
+        has_setup = bool(str(info.get("setup_url", "") or "").strip())
+        auto_ok = has_setup and bool(getattr(sys, "frozen", False))
+        cached = _local_pkg_ready(info) if has_setup else ""
         dlg = QDialog(self)
         dlg.setWindowTitle("发现新版本")
         # 去掉标题栏右上角的 "?"（Qt 默认的上下文帮助按钮）
         dlg.setWindowFlags(dlg.windowFlags() & ~Qt.WindowContextHelpButtonHint)
-        dlg.setMinimumWidth(440)
+        dlg.setMinimumWidth(460)
         layout = QVBoxLayout(dlg)
-        layout.addWidget(QLabel(f"<b>发现新版本 SoloTalk {info.get('version', '')}</b>"))
+        layout.addWidget(QLabel(f"<b>发现新版本 SoloTalk {ver}</b>"))
         notes = info.get("notes", "")
         if notes:
             tb = QTextEdit(notes)
@@ -1604,19 +3676,170 @@ class MainWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl(url))
             dlg.accept()
 
-        btn_later = QPushButton("稍后提醒")
-        btn_open = QPushButton("前往下载")
-        btn_open.setStyleSheet("background:#3498db;color:white;font-weight:bold;")
-        btn_later.clicked.connect(
-            lambda: (print("[UPDATE] 用户选择「稍后提醒」"), dlg.reject())
-        )
-        btn_open.clicked.connect(_go)
+        want_auto = {"v": False}
+
+        def _auto():
+            want_auto["v"] = True
+            dlg.accept()
+
         box = QHBoxLayout()
         box.addStretch(1)
+        btn_later = QPushButton("稍后提醒")
+        btn_later.setCursor(Qt.PointingHandCursor)
+        btn_later.setFixedHeight(38)
+        btn_later.setMinimumWidth(104)
+        _bind_font(btn_later, 13)
+        btn_later.setStyleSheet(FluentMessageDialog._btn_qss("secondary"))
+        btn_later.clicked.connect(
+            lambda: (print("[UPDATE] 用户选择「稍后提醒」"), dlg.reject()))
         box.addWidget(btn_later)
+
+        btn_open = QPushButton("前往下载")
+        btn_open.setCursor(Qt.PointingHandCursor)
+        btn_open.setFixedHeight(38)
+        btn_open.setMinimumWidth(104)
+        _bind_font(btn_open, 13, medium=not auto_ok)
+        btn_open.setStyleSheet(
+            FluentMessageDialog._btn_qss("secondary" if auto_ok else "primary"))
+        btn_open.clicked.connect(_go)
         box.addWidget(btn_open)
+
+        if auto_ok:
+            btn_auto = QPushButton("安装更新" if cached else "立即更新")
+            btn_auto.setCursor(Qt.PointingHandCursor)
+            btn_auto.setFixedHeight(38)
+            btn_auto.setMinimumWidth(104)
+            _bind_font(btn_auto, 13, medium=True)
+            btn_auto.setStyleSheet(FluentMessageDialog._btn_qss("primary"))
+            btn_auto.setDefault(True)
+            btn_auto.clicked.connect(_auto)
+            box.addWidget(btn_auto)
+            tip = QLabel("点「立即更新」会自动下载安装包，下好会弹出安装向导（进度看得见）；"
+                         "安装时程序会关闭，装好自动重新打开，题包、录音和历史记录都会保留。")
+            tip.setWordWrap(True)
+            tip.setStyleSheet(f"color:{D_MUTED}; font-size:12px; background:transparent;")
+            layout.addWidget(tip)
         layout.addLayout(box)
         dlg.exec_()
+        if want_auto["v"]:
+            if cached:
+                print(f"[UPDATE] 本地已有安装包，直接进入安装确认：{cached}")
+                self._offer_install(cached, info)
+            else:
+                self._start_update_download(info)
+
+    # ---------- 自动更新：下载 → 校验 → 安装向导 → 自动重启 ----------
+    def _start_update_download(self, info):
+        """下载安装包（带进度）。下完再问一次是否安装，绝不偷偷装。"""
+        if not str(info.get("setup_url", "") or "").strip():
+            return
+        dlg = UpdateDownloadDialog(self, info)
+        dlg.exec_()
+        if dlg.err:
+            print(f"[UPDATE] 下载失败: {dlg.err}")
+            FluentMessageDialog.warning(
+                self, "更新失败",
+                f"安装包下载失败：\n{dlg.err}\n\n"
+                "可以稍后重试，或点「前往下载」到发布页手动下载安装。")
+            return
+        if not dlg.downloaded_path:
+            print("[UPDATE] 用户取消下载")
+            return
+        self._offer_install(dlg.downloaded_path, info)
+
+    def _offer_install(self, path, info):
+        """二次确认后才真正安装（会关闭程序）。"""
+        ver = str(info.get("version", ""))
+        reply = FluentMessageDialog.question(
+            self, "安装更新",
+            f"SoloTalk {ver} 的安装包已就绪。\n\n"
+            "现在安装吗？安装过程会关闭当前程序，装好后自动重新打开；"
+            "题包、录音、历史记录都在用户数据目录里，不会被删除。",
+            buttons=QMessageBox.Yes | QMessageBox.No,
+            default=QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            print("[UPDATE] 用户选择稍后安装")
+            FluentMessageDialog.information(
+                self, "稍后安装",
+                f"安装包已保存到：\n{path}\n\n双击该文件即可安装。")
+            return
+        if not os.path.isfile(path):
+            # ❗别只弹个「不存在」就结束：用户已经点了「是」，回首页等于白跑一趟。
+            #   直接给一条「现在重新下载」的路，省得他自己回去再点一遍「立即更新」。
+            retry = FluentMessageDialog.question(
+                self, "安装包不存在",
+                f"找不到安装包：\n{path}\n\n"
+                "它可能已被清理，或被杀毒软件拦截删除。\n要现在重新下载吗？",
+                buttons=QMessageBox.Yes | QMessageBox.No,
+                default=QMessageBox.Yes)
+            if retry == QMessageBox.Yes:
+                print("[UPDATE] 安装包缺失，用户选择重新下载")
+                self._start_update_download(info)
+            return
+        if not getattr(sys, "frozen", False):
+            FluentMessageDialog.information(
+                self, "源码运行模式",
+                "当前是源码运行（非打包版），不会自动安装。\n"
+                f"安装包已保存到：\n{path}\n\n双击即可安装。")
+            return
+        print("[UPDATE] 用户确认安装，准备退出并启动安装向导")
+        # 关窗 → closeEvent 里先释放播放器，再拉起安装器（见 closeEvent 末尾）
+        self._pending_install = path
+        self.close()
+        if getattr(self, "_pending_install", ""):
+            # close() 被中途退出确认拦下了，用户没真的退出 → 取消本次安装
+            self._pending_install = ""
+            print("[UPDATE] 用户取消了退出，本次安装放弃")
+
+    def _launch_installer(self, setup_path):
+        """交给一段临时 .bat 完成「等主程序退出 → 显示安装向导 → 重新启动」。
+
+        ❗为什么必须落成 .bat，而不是把整条命令塞给 `cmd /c`：
+          subprocess 传 list 时 Windows 按 list2cmdline 把内层引号转义成 `\\"`，
+          cmd 再解析一遍就乱了 —— 实测会弹「Windows 找不到 '\\' 文件」，
+          安装根本没启动（用户 11:51 遇到的正是这个）。
+          写进 .bat 由 cmd 自己按批处理语法解析，引号不会再被二次转义。
+
+        ❗不再用 /SILENT：用户要求看得见安装过程。装完后 Inno 的 [Run] postinstall
+          会拉起程序；这里再兜一层启动，但先检查「是否已在运行」，避免开两份。
+
+        用 cmd 而不是直接 Popen 安装包：安装器要覆盖正在运行的 exe，必须等本进程
+        完全退出，而本进程退出后就没人再拉起它了，所以要把整条链交给独立进程。
+        PrivilegesRequired=lowest 装到 %LOCALAPPDATA%，不会弹 UAC。
+        """
+        if not getattr(sys, "frozen", False):
+            print("[UPDATE] 源码运行模式：不执行安装，交给用户手动双击")
+            return False
+        setup_path = os.path.normpath(setup_path)
+        exe = os.path.normpath(sys.executable)   # start 对正斜杠路径不可靠
+        if not os.path.isfile(setup_path):
+            print(f"[UPDATE] 安装包不存在: {setup_path}")
+            return False
+        bat = os.path.join(tempfile.gettempdir(), "solotalk_update.bat")
+        # ❗所有系统命令都写全路径：PATH 里若有 Git/MSYS 的同名程序（find.exe 等），
+        #   裸写 `find /i` 会被顶掉并报 "find: 非法选项"（实测踩过）。
+        sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        script = [
+            "@echo off",
+            "rem generated by SoloTalk, runs once per update",
+            f'"{os.path.join(sys32, "ping.exe")}" -n 4 127.0.0.1 >nul',   # ≈3 秒等主程序释放资源
+            f'start "" /wait "{setup_path}" /NORESTART /CLOSEAPPLICATIONS',
+            f'"{os.path.join(sys32, "ping.exe")}" -n 4 127.0.0.1 >nul',
+            # 向导装完 Inno 可能已经拉起程序，已在运行就不再开第二份
+            f'"{os.path.join(sys32, "tasklist.exe")}" /fi "imagename eq SoloTalk.exe" /nh 2>nul'
+            f' | "{os.path.join(sys32, "find.exe")}" /i "SoloTalk.exe" >nul && goto done',
+            f'start "" "{exe}"',
+            ":done",
+        ]
+        try:
+            with open(bat, "w", encoding="mbcs", errors="replace", newline="\r\n") as f:
+                f.write("\n".join(script) + "\n")
+            subprocess.Popen(["cmd", "/c", bat], creationflags=0x08000000, close_fds=True)
+            print(f"[UPDATE] 已交给批处理执行安装：{bat}")
+            return True
+        except Exception as e:
+            print(f"[UPDATE] 启动安装程序失败: {type(e).__name__}: {e}")
+            return False
 
 class _SmoothScroll(QObject):
     """给 QAbstractScrollArea 加缓动滚动（微信 / SecRandom 那种跟手又顺滑的手感）。
@@ -1725,10 +3948,52 @@ D_ICON_DOC = [
     "M16 17H8",
     "M10 9H8",
 ]
+D_ICON_CHAT = [     # 对话气泡（Feather message-circle）：Part B 角色扮演用
+    "M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7"
+    " 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8"
+    " 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z",
+]
+D_ICON_FOLDER = [   # 文件夹（Feather folder）：「打开录音文件夹」链接用
+    "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z",
+    "M8 15h8",
+]
+D_ICON_EDIT = [     # 铅笔（Feather edit-3）：编辑模式标题 / 编辑页用
+    "M12 20h9",
+    "M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z",
+]
+D_ICON_UPLOAD = [   # 上传（Feather upload）：选择视频 / 选择音频按钮用
+    "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+    "M17 8l-5-5-5 5",
+    "M12 3v12",
+]
+D_ICON_IMAGE = [   # 图片（Feather image）：情景介绍配图用
+    "M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z",
+    "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z",
+    "M21 15l-5-5L5 21",
+]
 D_ICON_OK = [   # 对勾圆环（Feather check-circle）：确认 / 已是最新 提示用
     "M22 11.08V12a10 10 0 1 1-5.93-9.14",
     "M22 4L12 14.01l-3-3",
 ]
+# 「更多」页左侧导航专用（2026-11-06 换掉彩色 emoji，统一单色线性图标）
+D_ICON_SLIDERS = [   # 个性化
+    "M4 21v-7", "M4 10V3", "M12 21v-9", "M12 8V3", "M20 21v-5", "M20 12V3",
+    "M1 14h6", "M9 8h6", "M17 16h6",
+]
+D_ICON_TOOL = [      # 模型检查（Feather tool）
+    "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94"
+    "l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+]
+D_ICON_INFO = [      # 关于
+    "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z",
+    "M12 16v-4", "M12 8h.01",
+]
+D_ICON_DOWNLOAD = [  # 更新&下载地址（Feather download）
+    "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+    "M7 10l5 5 5-5", "M12 15V3",
+]
+D_ICON_PLUS = ["M12 5v14", "M5 12h14"]     # 增加一条标准答案
+D_ICON_MINUS = ["M5 12h14"]                 # 删除一条标准答案
 
 
 def _d_label(text, size_px=13, color=D_TEXT, medium=False, bold=False,
@@ -1762,14 +4027,246 @@ def _d_hline():
     return ln
 
 
-def _d_card(title=None, icon_paths=None):
-    """Fluent 白卡片：圆角 14 + 1px 淡描边 + 标题行 + 细分割线。返回 (卡片, 内容布局)。"""
+class _DropHintOverlay(QWidget):
+    """拖入题目包时盖满主窗口的「松手即可添加」回应层。
+
+    为什么要有它：以前把 .solo 拖到窗口上**毫无反应**（窗口根本没开 acceptDrops），
+    用户不知道是「拖错了位置」还是「软件不支持」。现在按系统级拖放的一致做法给回应：
+
+      拖入有效题目包 → 整窗淡入磨砂蒙层 + 边缘虚线缓慢流动 + 「松开即可添加题目包」
+      拖到别的东西 / 正在练习 → 同一层切灰态，说明为什么不能放
+      松手或移出窗口 → 快速淡出
+
+    ❗纯视觉层：`WA_TransparentForMouseEvents` 让它不参与命中测试，拖放事件照旧落到
+      MainWindow（真正 accept 的地方）。所以它既不会挡拖拽，也点不坏下面的按钮。
+    ❗不用 QGraphicsOpacityEffect 做淡入：它会把子控件的自绘内容一起吃掉（画进度条
+      时踩过），这里自己维护 alpha 属性 + QPropertyAnimation。
+    """
+
+    _PAD = 14            # 虚线框距窗口边缘
+    _DASH_ON, _DASH_OFF = 7, 6
+    _RING = 84           # 图标圆底直径（px）
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        # 不自己擦背景：蒙层要透出下面那张窗口快照，形成"磨砂"而不是一块死白板
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self._alpha = 0.0
+        self._phase = 0.0
+        self._valid = True
+        self._title = ""
+        self._sub = ""
+        self._snap = None
+        self._icon_ok = None
+        self._icon_bad = None
+        self._anim = QPropertyAnimation(self, b"alpha", self)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.finished.connect(self._on_fade_done)
+        # 虚线流动 / 圆底呼吸：只在可见时跑
+        self._march = QTimer(self)
+        self._march.setInterval(50)
+        self._march.timeout.connect(self._tick)
+        self.hide()
+
+    # ---------------- 动画属性 ----------------
+    def _get_alpha(self):
+        return self._alpha
+
+    def _set_alpha(self, value):
+        self._alpha = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    alpha = pyqtProperty(float, _get_alpha, _set_alpha)
+
+    def _tick(self):
+        self._phase += 2.0
+        self.update()
+
+    def _fade_to(self, target):
+        target = 1.0 if target >= 0.5 else 0.0
+        if abs(self._alpha - target) < 0.01:
+            if target <= 0.0 and self.isVisible():
+                self._march.stop()
+                self.hide()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._alpha)
+        self._anim.setEndValue(target)
+        # 淡出比淡入利落一点（松手后要马上看四选一，不该拖着）
+        self._anim.setDuration(190 if target > self._alpha else 130)
+        self._anim.start()
+
+    def _on_fade_done(self):
+        if self._alpha <= 0.001:
+            self._march.stop()
+            self.hide()
+
+    # ---------------- 对外 ----------------
+    def show_hint(self, valid, title, sub):
+        """显示（或就地切换）提示。重复调用是幂等的 —— dragMove 会每帧来一次。"""
+        self._valid = bool(valid)
+        self._title = title
+        self._sub = sub
+        par = self.parentWidget()
+        if not self.isVisible():
+            # 只在"从隐藏到显示"这一下抓快照：抓完才 show，不会把自己也拍进去
+            try:
+                self._snap = par.grab() if par is not None else None
+            except Exception:
+                self._snap = None
+            if par is not None:
+                self.setGeometry(par.rect())
+            self.raise_()
+            self.show()
+        if not self._march.isActive():
+            self._march.start()
+        self._fade_to(1.0)
+
+    def hide_hint(self):
+        if self.isVisible():
+            self._fade_to(0.0)
+
+    # ---------------- 绘制 ----------------
+    def _icon(self, valid):
+        attr = "_icon_ok" if valid else "_icon_bad"
+        pm = getattr(self, attr)
+        if pm is None:
+            pm = _svg_pixmap(D_ICON_DOWNLOAD if valid else D_ICON_WARN,
+                             D_ACCENT_DEEP if valid else "#8B98A6", 38)
+            setattr(self, attr, pm)
+        return pm
+
+    def paintEvent(self, event):
+        a = self._alpha
+        if a <= 0.001:
+            return
+        r = self.rect()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setOpacity(a)
+        try:
+            # ① 打底：窗口快照 + 冷白纱（≈91% 不透明，内容只剩轮廓，不抢字）
+            if self._snap is not None and not self._snap.isNull():
+                p.drawPixmap(r, self._snap)
+                p.fillRect(r, QColor(246, 250, 254, 233))
+            else:
+                p.fillRect(r, QColor(246, 250, 254, 252))
+
+            # ② 整窗边缘虚线圈：缓慢流动 = "这一整块都能放"
+            pen = QPen(QColor(D_ACCENT_DEEP if self._valid else "#A3AFBB"), 2)
+            pen.setDashPattern([self._DASH_ON, self._DASH_OFF])
+            pen.setDashOffset(-(self._phase % (self._DASH_ON + self._DASH_OFF)))
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(
+                QRectF(r).adjusted(self._PAD, self._PAD, -self._PAD, -self._PAD), 16, 16)
+
+            # ③ 图标圆底（呼吸）+ 标题 + 说明；淡入过程中整体从下往上浮 10px
+            rise = (1.0 - a) * 10.0
+            cx = r.center().x()
+            cy = r.center().y() - 12 + rise
+            tri = (self._phase % 34.0) / 34.0
+            pulse = 1.0 - abs(2.0 * tri - 1.0)
+            d = float(self._RING)
+            ring = QRectF(cx - d / 2, cy - d / 2, d, d)
+            halo = QColor(D_ACCENT if self._valid else "#C6D0D9")
+            halo.setAlpha(int(58 * (1.0 - pulse)))
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            pad = 6 + 10 * pulse
+            p.drawEllipse(ring.adjusted(-pad, -pad, pad, pad))
+            p.setBrush(QColor(D_ACCENT_SOFT if self._valid else "#F0F3F6"))
+            p.drawEllipse(ring)
+            ipm = self._icon(self._valid)
+            if ipm is not None and not ipm.isNull():
+                p.drawPixmap(int(round(cx - 19)), int(round(cy - 19)), ipm)
+
+            top = ring.bottom() + 22
+            p.setFont(_ui_font(19, medium=True))
+            p.setPen(QColor(D_TEXT))
+            p.drawText(QRectF(r.left() + 36, top, r.width() - 72, 30),
+                       Qt.AlignHCenter | Qt.AlignVCenter, self._title)
+            p.setFont(_ui_font(13))
+            p.setPen(QColor(D_SUB))
+            p.drawText(QRectF(r.left() + 36, top + 34, r.width() - 72, 62),
+                       Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, self._sub)
+        finally:
+            p.end()
+
+
+def _open_local_dir(path, parent=None):
+    """在资源管理器里打开一个本地目录；不存在就逐级往上找最近的存在目录。"""
+    d = os.path.abspath(path or "")
+    while d and not os.path.isdir(d):
+        _up = os.path.dirname(d)
+        if _up == d:
+            break
+        d = _up
+    if not os.path.isdir(d):
+        try:
+            FluentMessageDialog(parent, "目录不存在", f"目录不存在：{path}",
+                                icon=D_ICON_WARN,
+                                buttons=(("知道了", "primary", "ok"),)).exec_()
+        except Exception:
+            pass
+        return False
+    QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+    return True
+
+
+def _recordings_root_dir(data=None):
+    """「本次录音所在目录」→ 退到 exe/py 同级的 recordings/。
+
+    录音存的是相对路径（`recordings/<题包名>/xxx.wav`），cwd 不一定是程序目录，
+    所以统一用 `_BASE_DIR` 去拼；找不到就退到 recordings 根，再不行退程序目录。
+    """
+    def _abs(p):
+        if os.path.isabs(p):
+            return p
+        for base in (_DATA_DIR, _BASE_DIR):   # ❗重定向后优先新数据根，旧数据仍在程序目录
+            q = os.path.join(base, p)
+            if os.path.exists(q):
+                return q
+        return os.path.join(_DATA_DIR, p)
+
+    rec = (data or {}).get("recordings", {}) or {}
+    cands = []
+    for v in (rec.get("partA", ""), rec.get("partC", "")):
+        if v:
+            cands.append(v)
+    pb = rec.get("partB", {})
+    if isinstance(pb, dict):
+        cands += [v for v in pb.values() if v]
+    elif isinstance(pb, list):
+        cands += [v for v in pb if v]
+    for p in cands:
+        d = os.path.dirname(_abs(p))
+        if os.path.isdir(d):
+            return d
+    root = RECORDINGS_DIR   # 11-14 起已是绝对路径（跟随可写数据根）
+    return root if os.path.isdir(root) else _BASE_DIR
+
+
+def _d_card(title=None, icon_paths=None, plain=False):
+    """Fluent 白卡片：圆角 14 + 1px 淡描边 + 标题行 + 细分割线。返回 (卡片, 内容布局)。
+
+    plain=True：只保留标题行/分割线，去掉自己的白底和边框 —— 用于「标签页已经有一层
+    面板」的编辑页，避免卡片套卡片。
+    """
     f = QFrame()
     f.setObjectName("dCard")
-    f.setStyleSheet(
-        f"#dCard{{background:{D_CARD};border:1px solid {D_BD};border-radius:14px;}}")
+    if plain:
+        f.setStyleSheet("#dCard{background:transparent;border:none;border-radius:0;}")
+    else:
+        f.setStyleSheet(
+            f"#dCard{{background:{D_CARD};border:1px solid {D_BD};border-radius:14px;}}")
     v = QVBoxLayout(f)
-    v.setContentsMargins(18, 15, 18, 17)
+    if plain:
+        v.setContentsMargins(0, 15, 0, 17)
+    else:
+        v.setContentsMargins(18, 15, 18, 17)
     v.setSpacing(11)
     if title:
         hd = QHBoxLayout()
@@ -1853,8 +4350,610 @@ def _d_part_block(title, score, max_score, score_color, note, bg, border, title_
     return f
 
 
-def _d_section(title, color, body_widget):
-    """「▍标题 + 内容块」——与 MorePage._sub() 同一套小节语言。"""
+# ══════════════ 原文回放（详情页「题目内容」内嵌音频小播放器，2026-11-14）══════════════
+# .solo/.zip 里的官方媒体（content.mp3 听原文 / content.mp4 Part A 视频 /
+# contentB.mp3 Part C 独白 / ques1-3aswaudio.mp3 三问机答 / ques4+askaudio.mp3
+# 五答问题）在题目内容卡对应位置右侧提供「原文回放」：
+#   · 音频 → mpv 纯音频实例（vo=null，绝不出窗口）+ 可拖进度条；
+#   · 视频 / mpv 不可用 / 文件缺失 → os.startfile 交给系统默认播放器。
+_PKG_EXTRACT_CACHE = {}          # 包路径 → (temp_dir, base_dir)，懒解压缓存
+_REPLAY_MPV = None
+_REPLAY_LK = threading.RLock()
+_REPLAY_ACTIVE = None            # 正在占用回放实例的那一行（切换前先复位旧的）
+
+
+def _replay_player():
+    """详情页回放专用的 mpv 纯音频实例（懒建、单例、与练习页实例互不干扰）。"""
+    global _REPLAY_MPV
+    with _REPLAY_LK:
+        if _REPLAY_MPV is None and MPV_AVAILABLE:
+            try:
+                _REPLAY_MPV = mpv.MPV(
+                    vo="null",                # 只出声不出画，绝不弹独立视频窗口
+                    keep_open="always", idle=True, config=False,
+                    input_default_bindings=False, input_vo_keyboard=False,
+                    osc=False, terminal="no", really_quiet="yes",
+                    volume=100)
+            except Exception as e:
+                print(f"[REPLAY] mpv 回放实例创建失败，将退回系统播放器: {e}")
+                _REPLAY_MPV = None
+        return _REPLAY_MPV
+
+
+def _replay_shutdown():
+    """退出收尾：断开详情页回放实例（故意不 terminate，与练习页同一套退出策略）。"""
+    global _REPLAY_MPV
+    global _REPLAY_ACTIVE
+    with _REPLAY_LK:
+        if _REPLAY_ACTIVE is not None:
+            try:
+                _REPLAY_ACTIVE.stop(quiet=True)
+            except Exception:
+                pass
+        _REPLAY_ACTIVE = None
+        _REPLAY_MPV = None
+
+
+def _fmt_mmss(sec):
+    try:
+        sec = max(0, int(sec))
+    except Exception:
+        sec = 0
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _text_widget_has_selection(w):
+    try:
+        return bool(w.hasSelectedText())
+    except Exception:
+        try:
+            return bool(w.textCursor().hasSelection())
+        except Exception:
+            return False
+
+
+def _show_chinese_text_menu(w, global_pos):
+    """输入框右键菜单：中文 + 全局浅色圆角卡片。
+
+    Windows 深色模式下 Qt 原生编辑菜单是「黑底 + Undo/Redo/...」，与全局 UI 完全不搭；
+    这里自己搭一份，样式沿用 FluentSelect 那套白卡 / #E8F6FF hover / #0A9BE0 高亮。
+    文本里的 \\t 由 QMenu 画成右对齐快捷键列，不注册 QAction.shortcut（免得抢全局快捷键）。
+    """
+    try:
+        ro = bool(w.isReadOnly())
+    except Exception:
+        ro = False
+    menu = QMenu(w)
+    # 与 FluentSelect 一致：关系统边框 + 半透明底，QSS 的圆角才画得出来
+    menu.setWindowFlags(
+        menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    menu.setAttribute(Qt.WA_TranslucentBackground, True)
+    menu.setStyleSheet(
+        "QMenu { background:#FFFFFF; border:1px solid #D7E0E8; border-radius:10px;"
+        " padding:6px; }"
+        "QMenu::item { padding:7px 26px 7px 14px; border-radius:6px;"
+        " color:#22333F; font-size:13px; }"
+        "QMenu::item:selected { background:#E8F6FF; color:#0A9BE0; }"
+        "QMenu::item:disabled { color:#AEB8C4; }"
+        "QMenu::separator { height:1px; background:#EDF2F6; margin:4px 8px; }")
+    has_sel = _text_widget_has_selection(w)
+    try:
+        can_paste = (not ro) and bool(QApplication.clipboard().text())
+    except Exception:
+        can_paste = not ro
+
+    def add(text, fn, enabled=True):
+        act = QAction(text, menu)
+        act.setEnabled(enabled)
+        act.triggered.connect(lambda _c=False, f=fn: f())
+        menu.addAction(act)
+
+    add("撤销\tCtrl+Z", w.undo,
+        (not ro) and bool(getattr(w, "isUndoAvailable", lambda: True)()))
+    add("重做\tCtrl+Y", w.redo,
+        (not ro) and bool(getattr(w, "isRedoAvailable", lambda: True)()))
+    menu.addSeparator()
+    add("剪切\tCtrl+X", w.cut, (not ro) and has_sel)
+    add("复制\tCtrl+C", w.copy, has_sel)
+    add("粘贴\tCtrl+V", w.paste, can_paste)
+
+    def _delete_selection():
+        try:
+            if hasattr(w, "textCursor"):
+                cur = w.textCursor()
+                cur.removeSelectedText()
+                w.setTextCursor(cur)
+            else:
+                w.backspace()
+        except Exception:
+            pass
+
+    add("删除\tDelete", _delete_selection, (not ro) and has_sel)
+    menu.addSeparator()
+    add("全选\tCtrl+A", w.selectAll)
+    menu.exec_(global_pos)
+
+
+# ---------- 全局浅色悬停提示 ----------
+# ❗实测（11-14 17:02 源码版截图）：Windows 深色模式下 Qt 平台 tooltip 会忽略
+#   QToolTip 的 QSS background —— border-radius / color 生效了，背景仍是纯黑，
+#   长路径提示就糊成「黑底深字」看不清。app.setPalette 也压不住（QTipLabel 用
+#   QToolTip 自己的静态调色板）。与其跟平台插件较劲，这里直接接管
+#   QEvent.ToolTip，用自绘白卡显示，样式与全局卡片完全一致、100% 可控。
+class _TipBubble(QLabel):
+    """单例悬停气泡：自绘白卡（阴影 + 圆角 + 蓝色 info 图标），鼠标穿透不抢焦点。
+
+    ❗不用 QSS：顶层无边框 QLabel 上 QSS 的 border-radius 在真实 Windows 窗口里
+      不生效（17:13 实机截图只剩「白底 + 一行文字」），所以整块自己画。
+    """
+
+    _inst = None
+    _PAD_L, _PAD_R, _PAD_V = 32, 12, 7
+    _SHADOW = 4
+
+    @classmethod
+    def instance(cls):
+        if cls._inst is None:
+            cls._inst = cls()
+        return cls._inst
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint |
+                            Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+        self._anchor = None
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        # 透明顶层窗口每帧先清干净，避免上一帧残影
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.fillRect(self.rect(), Qt.transparent)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        s = self._SHADOW
+        card = self.rect().adjusted(s, s, -s, -s - 2)
+        for dy, alpha in ((3, 12), (2, 20), (1, 28)):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(30, 70, 105, alpha))
+            p.drawRoundedRect(card.adjusted(0, dy, 0, dy), 9, 9)
+        p.setBrush(QColor("#FFFFFF"))
+        p.setPen(QPen(QColor("#BFDCEF"), 1))
+        p.drawRoundedRect(card, 9, 9)
+        # 左侧 info 图标：浅蓝圆 + 深蓝 i
+        d = 16
+        ir = QRect(card.left() + 9, card.center().y() - d // 2 + 1, d, d)
+        p.setBrush(QColor("#E8F6FF"))
+        p.setPen(QPen(QColor("#8FD3F4"), 1))
+        p.drawEllipse(ir)
+        cx = ir.center().x()
+        p.setPen(QPen(QColor("#0A9BE0"), 1.6))
+        p.drawLine(cx, ir.top() + 4, cx, ir.top() + 5)
+        p.drawLine(cx, ir.top() + 8, cx, ir.bottom() - 4)
+        # 文字
+        tr = QRect(card.left() + self._PAD_L, card.top(),
+                   card.width() - self._PAD_L - self._PAD_R, card.height())
+        p.setPen(QColor("#22333F"))
+        p.setFont(_ui_font(12))
+        p.drawText(tr, Qt.AlignLeft | Qt.AlignVCenter, self.text())
+        p.end()
+
+    def popup(self, text, pos, anchor):
+        text = str(text).replace("\n", " ")
+        f = _ui_font(12)
+        self.setFont(f)
+        fm = QFontMetrics(f)
+        screen = QApplication.primaryScreen()
+        geom = screen.availableGeometry() if screen else None
+        avail = int(geom.width() * 0.52) if geom else 620
+        extra = self._PAD_L + self._PAD_R + 2 * self._SHADOW + 4
+        inner = avail - extra
+        if fm.boundingRect(text).width() > inner:
+            text = fm.elidedText(text, Qt.ElideMiddle, inner)
+        self.setText(text)
+        self.setFixedSize(fm.boundingRect(text).width() + extra,
+                          max(28, fm.height() + 2 * self._PAD_V + 2 * self._SHADOW + 4))
+        x, y = pos.x() + 14, pos.y() + 18
+        if geom:
+            x = max(geom.left() + 4, min(x, geom.right() - self.width() - 6))
+            y = max(geom.top() + 4, min(y, geom.bottom() - self.height() - 6))
+        self.move(x, y)
+        self._anchor = anchor
+        self.show()
+        self.raise_()
+        self._hide_timer.start(4000)
+
+    def dismiss(self):
+        self._hide_timer.stop()
+        self._anchor = None
+        if self.isVisible():
+            self.hide()
+
+
+class _ShallowTooltipFilter(QObject):
+    """装在 QApplication 上：所有 setToolTip 的控件都改走自绘白卡。"""
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.ToolTip:
+            w, text = obj, ""
+            for _ in range(6):
+                if w is None:
+                    break
+                try:
+                    text = w.toolTip() or ""
+                except Exception:
+                    text = ""
+                if text:
+                    break
+                w = w.parent()
+            bubble = _TipBubble.instance()
+            if text:
+                pos = ev.globalPos() if hasattr(ev, "globalPos") else QCursor.pos()
+                bubble.popup(text, pos, obj)
+            else:
+                bubble.dismiss()
+            QToolTip.hideText()      # 兜底：压住平台可能已排队的原生黑提示
+            return True              # 吞掉事件，不再走 Qt 原生 tooltip
+        if t == QEvent.MouseMove:
+            b = _TipBubble.instance()
+            a = b._anchor
+            if b.isVisible() and isinstance(a, QWidget):
+                r = a.rect()
+                r.moveTo(a.mapToGlobal(QPoint(0, 0)))
+                r.adjust(-8, -8, 8, 8)
+                if not r.contains(QCursor.pos()):
+                    b.dismiss()
+        elif t in (QEvent.Leave, QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                   QEvent.Wheel, QEvent.WindowDeactivate, QEvent.Hide, QEvent.FocusOut):
+            _TipBubble.instance().dismiss()
+        return super().eventFilter(obj, ev)
+
+
+class _ChineseContextMenuFilter(QObject):
+    """装在 QApplication 上：一处覆盖所有 QTextEdit / QPlainTextEdit / QLineEdit。
+
+    QTextEdit 的右键事件落在 viewport（可能还隔一层 qt_scrollarea_viewport），
+    所以沿 parent 链往上找输入控件；其它控件一律放行，不影响原有交互。
+    """
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.ContextMenu:
+            w = obj
+            for _ in range(5):
+                if w is None or isinstance(w, (QTextEdit, QPlainTextEdit, QLineEdit)):
+                    break
+                w = w.parent()
+            if isinstance(w, (QTextEdit, QPlainTextEdit, QLineEdit)):
+                try:
+                    pos = ev.globalPos() if hasattr(ev, "globalPos") else QCursor.pos()
+                    _show_chinese_text_menu(w, pos)
+                    return True
+                except Exception as e:
+                    print(f"[MENU] 中文右键菜单失败，回退原生菜单: {e}")
+        return super().eventFilter(obj, ev)
+
+
+def _hex_rgba(color, alpha):
+    """'#RRGGBB' + 透明度 0~1 → QSS 的 rgba() 写法（回放条按板块色着色用）。"""
+    h = (str(color or "#1565C0")).lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except Exception:
+        r, g, b = 21, 101, 192
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+class _AudioReplayWidget(QFrame):
+    """「原文回放」一行：安静的图标文字按钮 +（播放中才出现的）纤细进度条 + 时间。
+
+    2026-11-14 参考稿重做（用户嫌旧版大滑块丑）：
+      · 平时只有一颗低存在感按钮——半透明浅底 + 同色细边 + 单色喇叭/播放图标，
+        色调跟随所在板块（三问紫 / 五答绿 / 听原文蓝 / Part C 红），融入白卡；
+        悬停加深、按下再深（参考稿的交互原则）。
+      · 进度条只在播放中出现：4px 细轨 + 同色小圆钮，不再是大白框粗滑杆；
+        播放结束/中断即收回，只留按钮。
+    resolve 是调用方传的闭包：() -> 绝对路径或 None（详情记录里只有相对文件名，
+    base_dir 可能要现场解压原题目包）。
+    """
+
+    _ICON_AUDIO = [           # Feather volume-2（喇叭+一道声波）
+        "M11 5L6 9H2v6h4l5 4V5z",
+        "M15.54 8.46a5 5 0 0 1 0 7.07",
+    ]
+    _ICON_VIDEO = [           # Feather play（实心播放三角：Part A「打开视频」）
+        "M5 3l14 9-14 9V3z",
+    ]
+
+    def __init__(self, resolve, label="原文回放", width=252, external=False,
+                 tint="#1565C0"):
+        super().__init__()
+        self._resolve = resolve
+        self._path = None
+        self._dragging = False
+        self._dur = 0.0             # 最近一次读到的时长，拖动期间用它换算目标秒数
+        self._drag_target = 0.0     # 拖到的目标秒数
+        self._last_seek = 0.0       # 上次实时 seek 的单调时钟（节流用）
+        self._seek_hold = 0.0       # seek 落地前的时间窗：期间不被 mpv 滞后的 time_pos 拉回旧值
+        self._label = label
+        self._external = external   # True = 视频等不内嵌的媒体，点击直接交系统打开
+        self.setObjectName("replayRow")
+        # 行本身透明：不再画白框描边（旧版被嫌丑），视觉只剩按钮本体
+        self.setStyleSheet("#replayRow{background:transparent;border:none;}")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(9)
+
+        self.btn = QPushButton(label)
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.setFixedHeight(30)
+        _bind_font(self.btn, 11, medium=True)
+        self.btn.setIcon(QIcon(_svg_pixmap(
+            self._ICON_VIDEO if external else self._ICON_AUDIO, tint, 14)))
+        self.btn.setIconSize(QSize(15, 15))
+        # ❗clicked 会带 checked(bool) 位置参数，必须 lambda 吞掉
+        self.btn.clicked.connect(lambda _c=False: self.toggle())
+        self.btn.setStyleSheet(
+            f"QPushButton {{ background:{_hex_rgba(tint, 0.07)};"
+            f" border:1px solid {_hex_rgba(tint, 0.30)}; border-radius:8px;"
+            f" padding:0 12px; color:{tint}; }}"
+            f"QPushButton:hover {{ background:{_hex_rgba(tint, 0.13)};"
+            f" border-color:{_hex_rgba(tint, 0.55)}; }}"
+            f"QPushButton:pressed {{ background:{_hex_rgba(tint, 0.20)}; }}")
+        h.addWidget(self.btn)
+
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.slider.setValue(0)
+        self.slider.setFixedHeight(16)
+        self.slider.setStyleSheet(
+            f"QSlider::groove:horizontal {{ background:{_hex_rgba(tint, 0.16)};"
+            f" height:4px; border-radius:2px; }}"
+            f"QSlider::sub-page:horizontal {{ background:{tint}; border-radius:2px; }}"
+            f"QSlider::handle:horizontal {{ width:11px; height:11px; margin:-4px 0;"
+            f" background:{tint}; border:2px solid #FFFFFF; border-radius:8px; }}")
+        self.slider.sliderPressed.connect(self._on_drag_start)
+        self.slider.sliderMoved.connect(self._on_drag_move)
+        self.slider.sliderReleased.connect(self._on_drag_end)
+        h.addWidget(self.slider, 1)
+
+        self.time = QLabel("0:00 / 0:00")
+        _bind_font(self.time, 11)
+        self.time.setStyleSheet(f"background:transparent; color:{tint};")
+        h.addWidget(self.time)
+        # 未播放前先藏起进度条/时间（external 也一样），只留安静按钮
+        self.slider.setVisible(False)
+        self.time.setVisible(False)
+        self.setFixedWidth(width)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._tick)
+        self._playing = False
+
+    # ---------- 状态 ----------
+    def _reset_ui(self, tip=None):
+        self._playing = False
+        self._dragging = False
+        self._seek_hold = 0.0
+        self._drag_target = 0.0
+        if self._timer.isActive():
+            self._timer.stop()
+        self.btn.setText(self._label)
+        # 播放结束/中断后收回进度条与时间（external 模式本来就是隐藏的）
+        self.slider.setVisible(False)
+        self.time.setVisible(False)
+        self.slider.blockSignals(True)
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self.time.setText(tip or "0:00 / 0:00")
+
+    def _safe_resolve(self):
+        if self._path is None:
+            try:
+                self._path = self._resolve()
+            except Exception as e:
+                print(f"[REPLAY] 解析媒体路径失败: {e}")
+                self._path = False          # False = 解析过但失败，别反复试
+        return self._path or None
+
+    def _open_externally(self, tip="用系统播放器打开"):
+        path = self._safe_resolve()
+        if not path:
+            # external 模式时间标签是藏起来的，失败提示只能落在按钮文字上
+            self.btn.setText("找不到媒体")
+            return
+        try:
+            os.startfile(path)              # noqa: S606 —— 用户主动点击，交给系统默认方式
+        except Exception as e:
+            print(f"[REPLAY] os.startfile 失败: {e}")
+            self.btn.setText("无法打开")
+
+    # ---------- 动作 ----------
+    def toggle(self):
+        if self._external:
+            # 视频（Part A content.mp4）：详情页不内嵌画面，交给系统默认播放器
+            self._open_externally()
+            return
+        p = _replay_player()
+        if p is None:
+            # mpv 不可用（缺 libmpv / 加载失败）→ 系统默认播放器兜底
+            self._open_externally()
+            return
+        if _REPLAY_ACTIVE is not None and _REPLAY_ACTIVE is not self:
+            _REPLAY_ACTIVE.stop(quiet=True)
+        if not self._playing:
+            self._start(p)
+            return
+        try:
+            paused = bool(p.pause)
+            p.pause = not paused
+            self.btn.setText("暂停" if paused else "继续")
+        except Exception as e:
+            print(f"[REPLAY] 切换暂停失败: {e}")
+            self._reset_ui()
+
+    def _start(self, p):
+        path = self._safe_resolve()
+        if not path:
+            self.btn.setText("找不到媒体")   # 时间标签播放前是隐藏的，提示上按钮
+            return
+        if not os.path.isfile(path):
+            self.btn.setText("媒体不存在")
+            return
+        try:
+            # ❗必须声明 global：不声明的话下面这句只赋值给局部变量，
+            #   模块级 _REPLAY_ACTIVE 永远是 None → 切换行时旧的永远不被停、
+            #   所有行的定时器同时读同一个 mpv → 「所有进度条一模一样」
+            global _REPLAY_ACTIVE
+            with _REPLAY_LK:
+                _REPLAY_ACTIVE = self
+            p.command_async("loadfile", path)
+            # ❗loadfile 之后必须补 set pause no（练习页同款铁律），否则停在暂停帧
+            p.command_async("set", "pause", "no")
+        except Exception as e:
+            print(f"[REPLAY] 内嵌播放失败，改用系统播放器: {e}")
+            with _REPLAY_LK:
+                if _REPLAY_ACTIVE is self:
+                    _REPLAY_ACTIVE = None
+            self._open_externally()
+            return
+        self._playing = True
+        self._dragging = False
+        self._drag_target = 0.0
+        self._seek_hold = 0.0
+        self._last_seek = 0.0
+        self.btn.setText("暂停")
+        # 播放真正开始后才显示进度条/时间
+        self.slider.setVisible(True)
+        self.time.setVisible(True)
+        self._tick()
+        self._timer.start()
+
+    def stop(self, quiet=False):
+        global _REPLAY_ACTIVE
+        p = _replay_player()
+        if p is not None and self._playing:
+            try:
+                p.command_async("stop")
+            except Exception:
+                pass
+        self._reset_ui()
+        with _REPLAY_LK:
+            if _REPLAY_ACTIVE is self:
+                _REPLAY_ACTIVE = None
+        if not quiet:
+            self.time.setText("0:00 / 0:00")
+
+    # ---------- 进度 ----------
+    def _do_seek(self, t, exact=False):
+        """把播放位置挪到 t 秒。mpv 的 seek flags 必须用 '+' 连成单个参数。"""
+        p = _replay_player()
+        if p is None or not self._playing:
+            return
+        try:
+            p.command_async("seek", float(t), "absolute+exact" if exact else "absolute")
+            # 拖到末尾触发 eof 后 mpv 会停在暂停帧；本来在播放就补回 pause no，
+            # 这样往回拖还能继续听（手动暂停时按钮是「继续」，不强制恢复播放）
+            if self.btn.text() == "暂停":
+                p.command_async("set", "pause", "no")
+        except Exception as e:
+            print(f"[REPLAY] 拖动进度失败: {e}")
+
+    def _on_drag_start(self):
+        self._dragging = True
+        self._seek_hold = 0.0
+        p = _replay_player()
+        try:
+            self._dur = float(p.duration or 0.0) if p is not None else 0.0
+        except Exception:
+            self._dur = 0.0
+        self._drag_target = self.slider.value() / 1000.0 * self._dur
+        self._last_seek = 0.0
+
+    def _on_drag_move(self, value):
+        """拖动过程中跟手：时间即时变化，并节流实时 seek（松手前声音就跟着走）。"""
+        self._dragging = True
+        if self._dur <= 0:
+            return
+        self._drag_target = max(0.0, min(self._dur, value / 1000.0 * self._dur))
+        self.time.setText(f"{_fmt_mmss(self._drag_target)} / {_fmt_mmss(self._dur)}")
+        now = time.monotonic()
+        if now - self._last_seek >= 0.09:      # ~110ms 一次，别把 mpv 命令队列刷爆
+            self._last_seek = now
+            self._do_seek(self._drag_target)   # 拖动中用关键帧 seek，跟手更快
+
+    def _on_drag_end(self):
+        self._dragging = False
+        if not self._playing or self._dur <= 0:
+            return
+        self._drag_target = max(0.0, min(self._dur, self.slider.value() / 1000.0 * self._dur))
+        self._do_seek(self._drag_target, exact=True)   # 松手补一次精确落点
+        # mpv 是异步 seek，time_pos 会滞后一小会儿；这段窗口内以拖动目标为准，
+        # 否则定时器会拿旧 pos 把滑块/时间「弹回去」
+        self._seek_hold = time.monotonic() + 0.5
+        self.time.setText(f"{_fmt_mmss(self._drag_target)} / {_fmt_mmss(self._dur)}")
+
+    def _tick(self):
+        if not self._playing:
+            return
+        p = _replay_player()
+        if p is None:
+            self._reset_ui()
+            return
+        try:
+            # 属性访问（time_pos / duration），不可用时按 0 处理，别让一轮 tick 抛异常
+            pos = float(p.time_pos or 0.0)
+        except Exception:
+            pos = 0.0
+        try:
+            dur = float(p.duration or 0.0)
+        except Exception:
+            dur = 0.0
+        if dur > 0:
+            self._dur = dur
+        if self._dragging or time.monotonic() < self._seek_hold:
+            # 拖动中 / seek 刚落地：显示拖动目标，别用滞后的 time_pos 覆盖
+            if self._dur > 0:
+                if not self._dragging:
+                    self.slider.blockSignals(True)
+                    self.slider.setValue(int(self._drag_target / self._dur * 1000))
+                    self.slider.blockSignals(False)
+                self.time.setText(
+                    f"{_fmt_mmss(self._drag_target)} / {_fmt_mmss(self._dur)}")
+            return
+        if dur > 0 and pos >= dur - 0.05:
+            # 播完（keep_open=always 末尾会停在暂停帧）：复位按钮与进度条
+            self.stop()
+            return
+        if dur > 0:
+            self.slider.blockSignals(True)
+            self.slider.setValue(int(pos / dur * 1000))
+            self.slider.blockSignals(False)
+        self.time.setText(f"{_fmt_mmss(pos)} / {_fmt_mmss(dur)}")
+
+    def hideEvent(self, e):
+        # 详情对话框关闭 / 切页时顺手停掉，别让声音一直放
+        if self._playing:
+            self.stop(quiet=True)
+        super().hideEvent(e)
+
+
+def _d_section(title, color, body_widget, size=13, trailing=None):
+    """「▍标题 + 内容块」——与 MorePage._sub() 同一套小节语言。
+
+    size：标题字号。详情页「题目内容」卡里 Part 级标题用 16、小节用 14，
+    拉开两级层级（2026-11-14 用户反馈「ABC 各级标题字号调大」）；其余
+    调用方不传 size 保持 13，观感不变。
+    trailing：可选控件（如「原文回放」），放在标题行最右侧，垂直居中。
+    """
     w = QWidget()
     w.setStyleSheet("background:transparent;")
     v = QVBoxLayout(w)
@@ -1862,9 +4961,18 @@ def _d_section(title, color, body_widget):
     v.setSpacing(7)
     head = QLabel(f"<span style='color:{color};'>▍</span>{title}")
     head.setTextFormat(Qt.RichText)
-    _bind_font(head, 13, medium=True)
+    _bind_font(head, size, medium=True)
     head.setStyleSheet("background:transparent;")
-    v.addWidget(head)
+    if trailing is None:
+        v.addWidget(head)
+    else:
+        hr = QHBoxLayout()
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.setSpacing(10)
+        hr.addWidget(head)
+        hr.addStretch(1)
+        hr.addWidget(trailing, 0, Qt.AlignVCenter)
+        v.addLayout(hr)
     v.addWidget(body_widget)
     return w
 
@@ -1932,6 +5040,13 @@ class FluentSelect(QPushButton):
         self.clicked.connect(self._open_menu)
 
     # ---- 数据 ----
+    def clearItems(self):
+        """清空所有选项（字体等下拉在下载/导入后重建用）。"""
+        self._menu.clear()
+        self._items = []
+        self._index = 0
+        self._label.setText("")
+
     def addItem(self, text, data=None):
         act = QAction(text, self._menu)
         act.setCheckable(True)
@@ -1978,6 +5093,54 @@ class FluentSelect(QPushButton):
 # ❗为什么不用 QMessageBox：它的按钮交给**系统主题**绘制 —— 灰底、方角、老式描边，
 #   和 App「天蓝渐变底 + 白色大圆角卡片 + 强调色按钮」完全不是一套语言
 #   （用户截图里那"三个灰按钮"就是它）。这里用真控件自己拼，与首页同源。
+# ❗禁用态：Qt 默认只把文字压灰，底色仍是原来的蓝/白 → 看着"能点"其实是死的。
+#   统一改成「浅灰底 + 更浅描边 + 灰字」，且必须写在 :hover 之后（同权重后者生效），
+#   否则鼠标移上去仍会亮起来。
+_BTN_DISABLED_QSS = (
+    "QPushButton:disabled { background:#F2F4F7; border:1px solid #E3E8ED;"
+    " color:#9BA7B4; font-weight:normal; }"
+    "QPushButton:disabled:hover { background:#F2F4F7; border:1px solid #E3E8ED;"
+    " color:#9BA7B4; }")
+
+
+class _DisabledCursorGuard(QObject):
+    """鼠标移到**禁用**按钮上时光标变「禁止」。
+
+    ❗禁用控件收不到鼠标事件（也不参与 cursor 传递），给它 setCursor 没用 ——
+    只能在应用级按坐标判断：QApplication.widgetAt() 是纯几何命中，与 enabled 无关。
+    """
+
+    def __init__(self, app):
+        super().__init__(app)
+        self._on = False
+        app.installEventFilter(self)
+
+    def _restore(self):
+        if self._on:
+            try:
+                QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+            self._on = False
+
+    def eventFilter(self, obj, ev):
+        try:
+            t = ev.type()
+            if t == QEvent.MouseMove:
+                w = QApplication.widgetAt(ev.globalPos())
+                hit = isinstance(w, QAbstractButton) and not w.isEnabled()
+                if hit and not self._on:
+                    QApplication.setOverrideCursor(Qt.ForbiddenCursor)
+                    self._on = True
+                elif not hit:
+                    self._restore()
+            elif t == QEvent.Leave:
+                self._restore()
+        except Exception:
+            pass
+        return False
+
+
 class FluentMessageDialog(QDialog):
     """与首页同源的 Fluent 提示/确认框：渐变底 + 单色线性图标 + 强调色圆角按钮。
 
@@ -2003,6 +5166,10 @@ class FluentMessageDialog(QDialog):
         self.setWindowTitle(title)
         self.setModal(True)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        # 与组件安装框保持一致：show 之前就把窗口图标挂上，标题栏不会闪系统默认图标
+        _ico = _resolve_resource_file("xixi.ico")
+        if _ico:
+            self.setWindowIcon(QIcon(_ico))
         self.setMinimumWidth(min_width)
         self.setObjectName("fmRoot")
         self.setStyleSheet(
@@ -2059,14 +5226,245 @@ class FluentMessageDialog(QDialog):
             return (f"QPushButton {{ background:{D_ACCENT_DEEP}; border:none;"
                     f" border-radius:10px; padding:0 22px; color:#FFFFFF;"
                     f" font-weight:bold; }}"
-                    f"QPushButton:hover {{ background:{D_ACCENT}; }}")
+                    f"QPushButton:hover {{ background:{D_ACCENT}; }}"
+                    + _BTN_DISABLED_QSS)
         if kind == "danger":
             return (f"QPushButton {{ background:#FFFFFF; border:1px solid #F0D5D5;"
                     f" border-radius:10px; padding:0 22px; color:#C0392B; }}"
-                    f"QPushButton:hover {{ background:#FDECEC; }}")
+                    f"QPushButton:hover {{ background:#FDECEC; }}"
+                    + _BTN_DISABLED_QSS)
         return (f"QPushButton {{ background:#FFFFFF; border:1px solid {D_BD};"
                 f" border-radius:10px; padding:0 22px; color:{D_SUB}; }}"
-                f"QPushButton:hover {{ background:{D_LINE}; }}")
+                f"QPushButton:hover {{ background:{D_LINE}; }}"
+                + _BTN_DISABLED_QSS)
+
+    def _choose(self, key):
+        self.clicked_key = key
+        self.accept()
+
+    # ── QMessageBox 兼容层 ──────────────────────────────────────────────
+    # 全局 20+ 处原本直接调 QMessageBox.information/warning/critical/question，
+    # 按钮交给系统主题绘制（灰底方角 + Yes/No + 自带黄三角/info 图标），
+    # 与 App「天蓝渐变 + 白卡 + 单色线性图标 + 强调色圆角按钮」完全不是一套语言。
+    # 这里给出同名静态方法：视觉走 FluentMessageDialog，返回值仍是
+    # QMessageBox.StandardButton，调用处的 `reply == QMessageBox.Yes` 无需改动。
+    @classmethod
+    def _qbox(cls, parent, title, text, level, buttons, default):
+        icon, color = {
+            "info": (D_ICON_OK, "#0A9BE0"),
+            "warn": (D_ICON_WARN, "#E6A23C"),
+            "error": (D_ICON_WARN, "#C0392B"),
+            "question": (D_ICON_INFO, "#0A9BE0"),
+        }[level]
+        items, mapping = [], []
+        if buttons is None:
+            items.append(("确定", "primary", "ok"))
+            mapping.append(("ok", QMessageBox.Ok))
+        else:
+            for flag, label, kind, key, value in (
+                (QMessageBox.Yes, "是", "primary", "yes", QMessageBox.Yes),
+                (QMessageBox.No, "否", "secondary", "no", QMessageBox.No),
+                (QMessageBox.Ok, "确定", "primary", "ok", QMessageBox.Ok),
+                (QMessageBox.Cancel, "取消", "secondary", "cancel", QMessageBox.Cancel),
+            ):
+                if buttons & flag:
+                    items.append((label, kind, key))
+                    mapping.append((key, value))
+            if not items:
+                items.append(("确定", "primary", "ok"))
+                mapping.append(("ok", QMessageBox.Ok))
+        def_key = items[0][2]
+        if default is not None:
+            for key, value in mapping:
+                if value == default:
+                    def_key = key
+                    break
+        dlg = cls(parent, title, text, icon=icon, icon_color=color,
+                  buttons=tuple(items), default_key=def_key)
+        dlg.exec_()
+        for key, value in mapping:
+            if dlg.clicked_key == key:
+                return value
+        # 直接关窗（未点按钮）一律视为取消，绝不误判成「确认退出/删除」
+        return QMessageBox.Cancel
+
+    @classmethod
+    def information(cls, parent, title, text, buttons=None, default=None):
+        return cls._qbox(parent, title, text, "info", buttons, default)
+
+    @classmethod
+    def warning(cls, parent, title, text, buttons=None, default=None):
+        return cls._qbox(parent, title, text, "warn", buttons, default)
+
+    @classmethod
+    def critical(cls, parent, title, text, buttons=None, default=None):
+        return cls._qbox(parent, title, text, "error", buttons, default)
+
+    @classmethod
+    def question(cls, parent, title, text, buttons=None, default=None):
+        return cls._qbox(parent, title, text, "question", buttons, default)
+
+
+# ══════════════════ 双击 .solo 打开 · 三选一卡片 ══════════════════
+class PackageOpenDialog(QDialog):
+    """文件关联启动时的四选一卡片：练习 / 模考 / 专项 / 编辑。
+
+    与 FluentMessageDialog / 首页同源：天蓝渐变底 + 白卡 + 单色线性图标 +
+    强调色圆角按钮。直接关窗或点「取消」→ clicked_key 保持 None，调用方
+    停在首页不做任何加载，避免误进模考。
+
+    ❗11-14 用户要求「加专项、安排 4 个顺序、练习的 3 个和编辑区分一下」：
+      顺序按「先作答、后制作」：练习 → 模考 → 专项（作答三项，按使用频率），
+      编辑属于老师制作流程，单独一组放最后。视觉上用分组小标题 + 分隔线 +
+      不同底色的横卡区分，编辑卡不再和作答卡混在同一排。
+    """
+
+    # (key, 标题, 描述, 图标, 图标底块浅色, 图标描边深色)
+    _PLAY = (
+        ("practice", "练习模式", "可跳过 / 上一步 · 免试音",
+         D_ICON_MIC, "#E8F6FF", "#0A9BE0"),
+        ("exam",     "模考模式", "不可跳过 · 含开场试音",
+         D_ICON_DOC, "#FFF7E8", "#8A6D1F"),
+        ("special",  "专项训练", "自选 A / B / C 篇目",
+         D_ICON_SLIDERS, "#F6F0FB", "#7B1FA2"),
+    )
+
+    def __init__(self, parent, path):
+        super().__init__(parent)
+        self.clicked_key = None
+        self.setWindowTitle("打开题目包")
+        self.setModal(True)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        _ico = _resolve_resource_file("xixi.ico")
+        if _ico:
+            self.setWindowIcon(QIcon(_ico))
+        self.setMinimumWidth(576)
+        self.setObjectName("pkgOpenRoot")
+        self.setStyleSheet(
+            f"#pkgOpenRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 18)
+        root.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        ic = QLabel()
+        ic.setFixedSize(36, 36)
+        ic.setAlignment(Qt.AlignCenter)
+        ic.setPixmap(_svg_pixmap(D_ICON_PKG, D_ACCENT_DEEP, 30))
+        ic.setStyleSheet("background:transparent;")
+        head.addWidget(ic, 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(6)
+        col.addWidget(_d_label("打开题目包", 16, D_TEXT, medium=True))
+        col.addWidget(_d_label(
+            f"要用哪种方式打开「{os.path.basename(path)}」？", 13, D_SUB))
+        head.addLayout(col, 1)
+        root.addLayout(head)
+        root.addSpacing(18)
+
+        root.addWidget(_d_label("▍ 开始作答", 12, D_SUB, medium=True, wrap=False))
+        root.addSpacing(10)
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        for key, title, desc, icon, soft, deep in self._PLAY:
+            cards.addWidget(self._play_card(key, title, desc, icon, soft, deep))
+        root.addLayout(cards)
+
+        root.addSpacing(16)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"QFrame{{background:{D_BD};border:none;}}")
+        root.addWidget(sep)
+        root.addSpacing(14)
+        root.addWidget(_d_label("▍ 编辑与制作", 12, D_SUB, medium=True, wrap=False))
+        root.addSpacing(10)
+        root.addWidget(self._edit_card())
+        root.addSpacing(18)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.setFixedHeight(36)
+        cancel.setMinimumWidth(104)
+        _bind_font(cancel, 13)
+        cancel.setStyleSheet(FluentMessageDialog._btn_qss("secondary"))
+        cancel.clicked.connect(self.reject)
+        foot.addWidget(cancel)
+        root.addLayout(foot)
+
+    def _play_card(self, key, title, desc, icon, soft, deep):
+        """作答类竖卡（练习 / 模考 / 专项），用各自模式的淡色底块区分。"""
+        b = QPushButton()
+        b.setObjectName("pkgCard")
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(124)
+        b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        b.setStyleSheet(
+            f"#pkgCard{{background:{D_CARD};border:1px solid {D_BD};"
+            f"border-radius:14px;padding:0;text-align:left;}}"
+            f"#pkgCard:hover{{border:1px solid {D_ACCENT};background:#F4FBFF;}}")
+        inner = QWidget()
+        # ❗同首页 _tile()：卡片里的 QLabel 必须整体透明掉鼠标事件，
+        #    否则点在文字上不会触发按钮的 clicked。
+        inner.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        inner.setStyleSheet("background:transparent;")
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
+        box = QLabel()
+        box.setFixedSize(34, 34)
+        box.setAlignment(Qt.AlignCenter)
+        box.setPixmap(_svg_pixmap(icon, deep, 20))
+        box.setStyleSheet(
+            f"background:{soft};border-radius:10px;border:none;")
+        v.addWidget(box, 0, Qt.AlignLeft)
+        v.addWidget(_d_label(title, 14, D_TEXT, medium=True, wrap=False))
+        v.addWidget(_d_label(desc, 11, D_MUTED))
+        v.addStretch(1)
+        bl = QVBoxLayout(b)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(inner)
+        b.clicked.connect(lambda _=False, k=key: self._choose(k))
+        return b
+
+    def _edit_card(self):
+        """制作类横卡：中性灰底 + 横向排布，和上面三张作答卡一眼分得开。"""
+        b = QPushButton()
+        b.setObjectName("pkgEditCard")
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(72)
+        b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        b.setStyleSheet(
+            f"#pkgEditCard{{background:#F5F7FA;border:1px solid {D_BD};"
+            f"border-radius:14px;padding:0;text-align:left;}}"
+            f"#pkgEditCard:hover{{border:1px solid {D_ACCENT};background:#EDF6FC;}}")
+        inner = QWidget()
+        inner.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        inner.setStyleSheet("background:transparent;")
+        h = QHBoxLayout(inner)
+        h.setContentsMargins(18, 14, 18, 14)
+        h.setSpacing(14)
+        box = QLabel()
+        box.setFixedSize(38, 38)
+        box.setAlignment(Qt.AlignCenter)
+        box.setPixmap(_svg_pixmap(D_ICON_EDIT, "#5A6B7B", 21))
+        box.setStyleSheet("background:#E7EDF3;border-radius:10px;border:none;")
+        h.addWidget(box, 0, Qt.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        col.addWidget(_d_label("编辑题目包", 14, D_TEXT, medium=True, wrap=False))
+        col.addWidget(_d_label("打开并修改题目、音频与配图", 11, D_MUTED, wrap=False))
+        h.addLayout(col, 1)
+        h.addStretch(1)
+        bl = QHBoxLayout(b)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(inner)
+        b.clicked.connect(lambda _=False: self._choose("edit"))
+        return b
 
     def _choose(self, key):
         self.clicked_key = key
@@ -2181,7 +5579,8 @@ class SpecialPartsDialog(QDialog):
             f"QPushButton {{ background:{D_ACCENT_DEEP}; border:none;"
             f" border-radius:10px; padding:10px 18px; color:white; font-weight:bold; }}"
             f"QPushButton:hover {{ background:{D_ACCENT}; }}"
-            f"QPushButton:disabled {{ background:{D_MUTED}; }}")
+            f"QPushButton:disabled {{ background:#F2F4F7; border:1px solid #E3E8ED;"
+                  f" color:#9BA7B4; }}")
         self.btn_start.clicked.connect(self.accept)
         foot.addStretch(1)
         foot.addWidget(btn_cancel)
@@ -2284,6 +5683,414 @@ class SpecialPartsDialog(QDialog):
         return [k for k, card in self._cards.items() if card.isChecked()]
 
 
+class BankModeDialog(QDialog):
+    """题库导入成功后模式选择（练习 / 专项 / 模考，单选）。
+
+    对齐首页三块磁贴的语义：练习=完整流程可跳过、专项=任选篇目免试音、
+    模考=全流程不可跳过。用户在题库导入成功后必须显式选一个模式，
+    选定后再按对应模式进入（专项则继续弹篇目多选）。
+    """
+    # 三种模式的展示信息：key / 标题 / 描述 / 图标(SVG path 列表，沿用首页磁贴)
+    _MODES = [
+        ("practice", "练习模式", "完整流程 · 可跳过 · 可回退",
+         ["M4 15v-3a8 8 0 0 1 16 0v3", "M3.5 14.5h4v6h-4z", "M16.5 14.5h4v6h-4z"],
+         ("#F2F8FD", "#283593")),
+        ("special", "专项训练", "任选 A/B/C 篇目组合 · 免试音 · 进度独立",
+         ["M12 3v3", "M12 18v3", "M3 12h3", "M18 12h3",
+          "M12 12m-5.5 0a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0"],
+         ("#F6F0FB", "#7B1FA2")),
+        ("exam", "模考模式", "全流程 · 不可跳过 · 计时严格",
+         ["M6 3h9l4 4v14H6z", "M15 3v4h4", "M9 12h6", "M9 16h4"],
+         ("#FFF7E8", "#8A6D1F")),
+    ]
+
+    def __init__(self, pkg=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("选择练习模式")
+        self.setModal(True)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.setMinimumWidth(440)
+        self.setMinimumHeight(360)
+        self.selected_mode = None
+        self._cards = {}
+
+        self.setObjectName("bmRoot")
+        self.setStyleSheet(
+            f"#bmRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 18)
+        root.setSpacing(0)
+
+        title = QLabel("选择练习模式")
+        title.setAlignment(Qt.AlignCenter)
+        _bind_font(title, 24, medium=True)
+        title.setStyleSheet(f"color:{D_TEXT}; background:transparent;")
+        sub = QLabel("本题库包导入成功，请选择要进行的模式")
+        sub.setAlignment(Qt.AlignCenter)
+        _bind_font(sub, 13)
+        sub.setStyleSheet(f"color:{D_SUB}; background:transparent;")
+        root.addWidget(title)
+        root.addWidget(sub)
+        root.addSpacing(18)
+
+        body = QVBoxLayout()
+        body.setSpacing(12)
+        for mode, name, desc, icon, tone in self._MODES:
+            body.addWidget(self._make_card(mode, name, desc, icon, tone))
+        root.addLayout(body)
+        root.addStretch(1)
+
+        # 底部按钮
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        cancel = QPushButton("取消")
+        cancel.setCursor(Qt.PointingHandCursor)
+        _bind_font(cancel, 14)
+        cancel.setStyleSheet(
+            f"QPushButton {{ background:white; border:1px solid {D_BD};"
+            f" border-radius:10px; padding:10px 18px; color:{D_SUB}; }}"
+            f"QPushButton:hover {{ background:{D_LINE}; }}")
+        cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("开始")
+        self.btn_ok.setCursor(Qt.PointingHandCursor)
+        _bind_font(self.btn_ok, 14, medium=True)
+        self.btn_ok.setStyleSheet(
+            f"QPushButton {{ background:{D_ACCENT_DEEP}; border:none;"
+            f" border-radius:10px; padding:10px 18px; color:white; font-weight:bold; }}"
+            f"QPushButton:hover {{ background:{D_ACCENT}; }}"
+            f"QPushButton:disabled {{ background:#F2F4F7; border:1px solid #E3E8ED;"
+                  f" color:#9BA7B4; }}")
+        self.btn_ok.setEnabled(False)
+        self.btn_ok.clicked.connect(self.accept)
+        foot.addStretch(1)
+        foot.addWidget(cancel)
+        foot.addWidget(self.btn_ok)
+        root.addSpacing(14)
+        root.addLayout(foot)
+
+    def _make_card(self, mode, name, desc, icon, tone):
+        b = QPushButton()
+        b.setObjectName("bmCard")
+        b.setCheckable(True)
+        b.setAutoExclusive(True)   # 单选：同一时刻只亮一张（互斥）
+        b.setFixedHeight(72)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setStyleSheet(
+            f"#bmCard {{ background:{D_CARD}; border:1px solid {D_BD};"
+            f" border-radius:14px; padding:0px; text-align:left; }}"
+            f"#bmCard:checked {{ background:{D_ACCENT_SOFT};"
+            f" border:1.5px solid {D_ACCENT_DEEP}; }}"
+            f"#bmCard:hover {{ border:1px solid {D_ACCENT}; }}")
+        lay = QHBoxLayout(b)
+        lay.setContentsMargins(16, 0, 16, 0)
+        lay.setSpacing(14)
+        ic = QLabel()
+        ic.setFixedSize(36, 36)
+        ic.setAlignment(Qt.AlignCenter)
+        ic.setStyleSheet(f"background:{tone[0]}; border-radius:18px; border:none;")
+        ic.setPixmap(_svg_pixmap(icon, tone[1], 20))
+        lay.addWidget(ic)
+        txt = QVBoxLayout()
+        txt.setSpacing(4)
+        t = QLabel(name)
+        _bind_font(t, 16, medium=True)
+        t.setStyleSheet(f"color:{D_TEXT}; background:transparent;")
+        d = QLabel(desc)
+        _bind_font(d, 12)
+        d.setStyleSheet(f"color:{D_SUB}; background:transparent;")
+        txt.addWidget(t)
+        txt.addWidget(d)
+        tw = QWidget()
+        tw.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        tw.setLayout(txt)
+        lay.addWidget(tw, 1)
+        b.toggled.connect(lambda on, m=mode: self._on_toggle(m, on))
+        self._cards[mode] = b
+        return b
+
+    def _on_toggle(self, mode, on):
+        # 单选：只有「被点亮」的那张才记为当前选择（互斥切换时另一张会先发 False）
+        if on:
+            self.selected_mode = mode
+            self.btn_ok.setEnabled(True)
+
+
+class MicTestDialog(QDialog):
+    """首页右上角「麦克风测试」：独立录 5 秒 → 自动回放 → 可反复手动回放 → 确认退出。
+
+    2026-11-07：练习模式取消开场试音，麦克风测试改成用户主动触发的独立入口。
+    ❗完全不依赖 PracticePage 的状态机（不碰 _current_phase / mpv / 进度文件）：
+      录音直接走 sounddevice，回放用 Windows 自带 winsound 异步播临时 wav，
+      不写 recordings 目录，也不和考试里的 libmpv 实例抢设备。
+    """
+
+    SECONDS = 5
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("麦克风测试")
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        _ico = _resolve_resource_file("xixi.ico")
+        if _ico:
+            self.setWindowIcon(QIcon(_ico))
+        # ❗11-14 用户反馈「窗口默认拉长一点」：done 状态下四个 104px 按钮
+        #   + 3×10 间距 + 左右 24px 边距 ≈ 542px，只给 500 会把「正常，完成」
+        #   「再测一次」压到窗口右边缘甚至裁字。给 580px 并显式设默认宽度
+        #   （QDialog 只靠 setMinimumWidth 时实际尺寸仍可能被 sizeHint 拽窄）。
+        self.setMinimumWidth(580)
+        self._frames = []
+        self._stream = None
+        self._wav_path = None
+        self._recording = False
+        self._left = 0
+        self._tick = None
+        self._duration_ms = 0
+
+        # 与首页 / FluentMessageDialog 同源：天蓝渐变底 + 白色圆角卡 + 单色线性图标 + 强调色按钮
+        self.setObjectName("micRoot")
+        self.setStyleSheet(
+            f"#micRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 18)
+        v.setSpacing(0)
+
+        # ── 头部：单色麦克风图标 + 标题 + 两行说明（与全局提示框同一套排版）──
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        ic = QLabel()
+        ic.setFixedSize(36, 36)
+        ic.setAlignment(Qt.AlignCenter)
+        ic.setPixmap(_svg_pixmap(D_ICON_MIC, D_ACCENT_DEEP, 30))
+        ic.setStyleSheet("background:transparent;")
+        top.addWidget(ic, 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(7)
+        col.addWidget(_d_label("麦克风测试", 16, D_TEXT, medium=True, wrap=True))
+        col.addWidget(_d_label("点击「开始测试」后正常朗读，录音 5 秒并自动回放。",
+                               13, D_SUB, wrap=True))
+        col.addWidget(_d_label("可反复点「回放录音」重听；听清后点「正常，完成」退出。",
+                               12, D_MUTED, wrap=True))
+        top.addLayout(col, 1)
+        v.addLayout(top)
+        v.addSpacing(18)
+
+        # ── 状态白卡：全局 14px 圆角卡片，状态文字和进度条都收进卡里 ──
+        card, cv = _d_card()
+        cv.setContentsMargins(18, 18, 18, 18)
+        cv.setSpacing(14)
+        self.lb_state = QLabel("准备就绪")
+        self.lb_state.setAlignment(Qt.AlignCenter)
+        self.lb_state.setStyleSheet(f"background:transparent; border:none; color:{D_SUB};")
+        _bind_font(self.lb_state, 14, medium=True)
+        cv.addWidget(self.lb_state)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, self.SECONDS)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        self.bar.setStyleSheet(
+            f"QProgressBar {{ background:{D_LINE}; border:none; border-radius:3px; }}"
+            f"QProgressBar::chunk {{ background:{D_ACCENT}; border-radius:3px; }}")
+        cv.addWidget(self.bar)
+        v.addWidget(card)
+        v.addSpacing(20)
+
+        # ── 按钮直接复用全局 FluentMessageDialog 的 QSS：
+        #    38px 高 / 10px 圆角 / 深蓝主按钮白字 / 白底描边次按钮 / 统一禁用态 ──
+        normal = FluentMessageDialog._btn_qss("secondary")
+        primary = FluentMessageDialog._btn_qss("primary")
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        foot.addStretch(1)
+        self.btn_close = QPushButton("关闭")
+        self.btn_replay = QPushButton("回放录音")
+        self.btn_ok = QPushButton("正常，完成")
+        self.btn_start = QPushButton("开始测试")
+        for b in (self.btn_close, self.btn_replay, self.btn_ok, self.btn_start):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(38)
+            b.setMinimumWidth(104)
+            _bind_font(b, 13, medium=(b is self.btn_ok))
+            b.setStyleSheet(primary if b is self.btn_ok else normal)
+        self.btn_close.clicked.connect(lambda _c=False: self.reject())
+        self.btn_replay.clicked.connect(lambda _c=False: self._replay())
+        self.btn_ok.clicked.connect(lambda _c=False: self._finish_ok())
+        self.btn_start.clicked.connect(lambda _c=False: self._start())
+        for b in (self.btn_close, self.btn_replay, self.btn_ok, self.btn_start):
+            foot.addWidget(b)
+        v.addLayout(foot)
+        self._set_state("idle")
+        self.resize(580, self.sizeHint().height())
+
+    # ---------- 状态机：idle / rec / play / done ----------
+    def _set_state(self, state):
+        self._state = state
+        self.btn_start.setEnabled(state in ("idle", "done"))
+        self.btn_start.setText("再测一次" if state == "done" else "开始测试")
+        self.btn_ok.setVisible(state == "done")
+        # 录完才有录音可回放；回放中禁用，避免重复触发打断当前播放
+        self.btn_replay.setVisible(state in ("play", "done"))
+        self.btn_replay.setEnabled(state == "done")
+        self.btn_replay.setText("回放中…" if state == "play" else "回放录音")
+        if state == "idle":
+            self.lb_state.setText("准备就绪")
+        elif state == "done":
+            self.lb_state.setText("能听清自己的声音吗？")
+
+    def _start(self):
+        self._cleanup()
+        self._frames = []
+        try:
+            self._stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
+                                          dtype="int16", callback=self._on_audio)
+            self._stream.start()
+        except Exception as e:
+            self.lb_state.setText(f"无法打开录音设备：{e}")
+            return
+        self._recording = True
+        self._left = self.SECONDS
+        self.bar.setValue(0)
+        self._set_state("rec")
+        self.lb_state.setText(f"录音中… 剩余 {self._left} 秒")
+        if self._tick is None:
+            self._tick = QTimer(self)
+            self._tick.timeout.connect(self._on_tick)
+        self._tick.start(1000)
+
+    def _on_audio(self, indata, frames, time_info, status):
+        if self._recording:
+            self._frames.append(indata.copy())
+
+    def _on_tick(self):
+        self._left -= 1
+        if self._left > 0:
+            self.lb_state.setText(f"录音中… 剩余 {self._left} 秒")
+            self.bar.setValue(self.SECONDS - self._left)
+            return
+        self._tick.stop()
+        self._finish_recording()
+
+    def _finish_recording(self):
+        self._recording = False
+        try:
+            if self._stream is not None:
+                self._stream.stop()
+                self._stream.close()
+        except Exception:
+            pass
+        self._stream = None
+        self.bar.setValue(self.SECONDS)
+        if not self._frames:
+            self._set_state("done")
+            self.lb_state.setText("没有录到声音，请检查麦克风权限后重试。")
+            return
+        try:
+            data = np.concatenate(self._frames)
+            fd, path = tempfile.mkstemp(prefix="solo_mic_", suffix=".wav")
+            os.close(fd)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(data.astype(np.int16).tobytes())
+            self._wav_path = path
+            self._duration_ms = int(len(data) / SAMPLE_RATE * 1000)
+            self._set_state("play")
+            self.lb_state.setText("正在回放录音…")
+            self._play(path)
+            QTimer.singleShot(self._duration_ms + 400, self._after_play)
+        except Exception as e:
+            self._set_state("done")
+            self.lb_state.setText(f"录音保存失败：{e}")
+
+    @staticmethod
+    def _play(path):
+        """回放优先用 Windows 自带 winsound（不碰 mpv）；失败再退 sounddevice。"""
+        try:
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return
+        except Exception:
+            pass
+        try:
+            with wave.open(path, "rb") as wf:
+                rate = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+            sd.play(np.frombuffer(raw, dtype=np.int16), rate)
+        except Exception:
+            pass
+
+    def _replay(self):
+        """「回放录音」：反复重听本次录音，不重录、不重置进度。"""
+        if not self._wav_path or not os.path.isfile(self._wav_path):
+            self.lb_state.setText("录音已失效，请点「再测一次」重录。")
+            return
+        self._set_state("play")
+        self.lb_state.setText("正在回放录音…")
+        self._play(self._wav_path)
+        QTimer.singleShot(self._duration_ms + 400, self._after_play)
+
+    def _after_play(self):
+        # 回放期间用户可能已关闭窗口：QTimer.singleShot 不随窗口销毁自动取消，
+        # 这里先判可见性，避免打到已销毁的 Qt 对象。
+        try:
+            if not self.isVisible() or self._state != "play":
+                return
+            self._set_state("done")
+        except Exception:
+            pass
+
+    def _finish_ok(self):
+        """点「正常，完成」→ 停止回放、删临时录音、关闭弹窗。"""
+        self._cleanup()
+        self.accept()
+        # accept() 对 exec_() 已足够；用 show() 打开时再兜一层，保证窗口立即消失
+        if self.isVisible():
+            self.hide()
+
+    def _cleanup(self):
+        self._recording = False
+        try:
+            if self._tick is not None:
+                self._tick.stop()
+        except Exception:
+            pass
+        try:
+            if self._stream is not None:
+                self._stream.stop()
+                self._stream.close()
+        except Exception:
+            pass
+        self._stream = None
+        try:
+            import winsound
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        if self._wav_path:
+            try:
+                os.remove(self._wav_path)
+            except Exception:
+                pass
+            self._wav_path = None
+
+    def reject(self):
+        self._cleanup()
+        super().reject()
+
+    def closeEvent(self, e):
+        self._cleanup()
+        super().closeEvent(e)
+
+
 class HomePage(QWidget):
     """首页：SecRandom 风格 —— 天蓝主色 + 2×2 宽磁贴卡 + 单色线性图标。
 
@@ -2314,6 +6121,8 @@ class HomePage(QWidget):
     ICON_SPECIAL  = ["M12 3v3", "M12 18v3", "M3 12h3", "M18 12h3",
                      "M12 12m-5.5 0a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0"]  # 准星/靶心：专项训练
     ICON_BANK     = ["M4 5h7v6H4z", "M13 5h7v6h-7z", "M4 13h7v6H4z", "M13 13h7v6h-7z"]  # 2×2 网格：题库/应用库
+    ICON_MIC      = ["M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z",
+                     "M5 11a7 7 0 0 0 14 0", "M12 18v3", "M8 21h8"]  # 麦克风：右上角测试入口
 
     def __init__(self, main_window):
         super().__init__()
@@ -2327,6 +6136,24 @@ class HomePage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(40, 34, 40, 24)
         root.setSpacing(0)
+
+        # 右上角：独立的麦克风测试入口（练习模式已取消开场试音，想测随时点）
+        top_row = QHBoxLayout()
+        top_row.addStretch(1)
+        btn_mic = QPushButton("  麦克风测试")
+        btn_mic.setIcon(QIcon(_svg_pixmap(self.ICON_MIC, self.ACCENT_DEEP, 18)))
+        btn_mic.setCursor(Qt.PointingHandCursor)
+        btn_mic.setToolTip("录 5 秒并回放，确认麦克风正常；不影响练习 / 模考进度")
+        _bind_font(btn_mic, 13)
+        btn_mic.setStyleSheet(
+            f"QPushButton {{ background:{self.CARD_BG}; border:1px solid {self.CARD_BD};"
+            f" border-radius:8px; padding:8px 14px; color:{self.ACCENT_DEEP}; }}"
+            f"QPushButton:hover {{ background:{self.ACCENT_SOFT}; border-color:{self.ACCENT}; }}"
+        )
+        btn_mic.clicked.connect(lambda _c=False: MicTestDialog(self).exec_())
+        top_row.addWidget(btn_mic)
+        root.addLayout(top_row)
+
         root.addStretch(1)
 
         center = QVBoxLayout()
@@ -2346,7 +6173,7 @@ class HomePage(QWidget):
 
         grid = QGridLayout()
         grid.setSpacing(16)
-        tile_practice = self._tile(self.ICON_PRACTICE, "练习模式", "可跳过 / 上一步，试音也能跳过")
+        tile_practice = self._tile(self.ICON_PRACTICE, "练习模式", "可跳过 / 上一步 · 免试音")
         tile_practice.clicked.connect(lambda: self.load_and_start("practice"))
         tile_exam = self._tile(self.ICON_EXAM, "模考模式", "不可跳过 / 上一步，试音不能跳过")
         tile_exam.clicked.connect(lambda: self.load_and_start("exam"))
@@ -2458,16 +6285,22 @@ class HomePage(QWidget):
         lay.addWidget(tw, 1)
         return b
 
-    def load_and_start(self, mode):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择题目包", "",
-            "全部题目包 (*.solo *.zip);;SoloTalk 题目包 (*.solo);;ZIP 压缩包 (*.zip)")
+    def load_and_start(self, mode, path=None):
+        """打开题目包并进入练习/模考/专项。
+
+        path 由文件关联（双击 .solo）传入时跳过 QFileDialog；其余行为不变。
+        """
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择题目包", "",
+                "全部题目包 (*.solo *.zip);;SoloTalk 题目包 (*.solo);;ZIP 压缩包 (*.zip)")
         if not path:
             return
         try:
             data, temp_dir, base_dir = _open_package_zip(path)
             self.main.current_package.from_dict(data, base_dir=base_dir)
             self.main.current_package.meta['temp_dir'] = temp_dir
+            self.main.current_package.meta["package_file"] = os.path.abspath(path)
             # 专项训练：先让用户选篇目，再按选定篇目裁剪题目包数据
             if mode == "special":
                 dlg = SpecialPartsDialog(self.main.current_package, self)
@@ -2481,10 +6314,17 @@ class HomePage(QWidget):
             self.main.practice_page.pkg = self.main.current_package
             self.main.practice_page.set_mode(mode, parts if mode == "special" else None)
             self.main.go_to(self.main.practice_page)
+            # ❗弹恢复进度框之前先清空上一套题残留的文字/图片，避免对话框背后
+            #   还显示「In this part, you are required to…」这类旧内容。
+            self.main.practice_page.text_display.clear()
+            self.main.practice_page.situation_text_view.setText("")
+            self.main.practice_page._situation_img_loaded = None
+            self.main.practice_page.display_stack.setCurrentWidget(
+                self.main.practice_page.text_display)
             # 进入后先检查该模式 + 该题包是否有“一半”的进度，再让用户选择继续或重新开始
             self.main.practice_page._check_and_prompt_progress()
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"加载失败：{str(e)}")
+            FluentMessageDialog.critical(self, "错误", f"加载失败：{str(e)}")
 
 # ------------------ 更多（左侧导航 + 右侧单栏内容） ------------------
 class MorePage(QWidget):
@@ -2505,12 +6345,15 @@ class MorePage(QWidget):
     QR_FILENAME = "qq_group_qr.jpg"
     ICON_FILENAME = "xixi.ico"
 
+    # ❗2026-11-06：原来是彩色 emoji（🎨🧩ℹ️⬆️💬📌），跟全站「单色线性 SVG 图标」
+    #   不是一个体系 → 换成同一套 Feather 风格路径，选中项染主色、其余中性灰。
     NAV_ITEMS = [
-        ("🎨", "个性化"),
-        ("ℹ️", "关于"),
-        ("⬆️", "更新&下载地址"),
-        ("💬", "意见反馈"),
-        ("📌", "使用须知&声明"),
+        (D_ICON_SLIDERS, "个性化"),
+        (D_ICON_TOOL, "模型检查"),
+        (D_ICON_INFO, "关于"),
+        (D_ICON_DOWNLOAD, "更新&下载地址"),
+        (D_ICON_CHAT, "意见反馈"),
+        (D_ICON_DOC, "使用须知&声明"),
     ]
 
     def __init__(self, main_window):
@@ -2534,16 +6377,20 @@ class MorePage(QWidget):
         lv.setSpacing(0)
 
         self.nav = QListWidget()
+        self.nav.setIconSize(QSize(16, 16))
         self.nav.setFrameShape(QFrame.NoFrame)
         self.nav.setStyleSheet(
             "QListWidget { background:transparent; border:none; outline:none; padding:10px 0; }"
-            "QListWidget::item { height:44px; margin:2px 10px; border-radius:8px;"
-            " color:#55606b; font-size:14px; }"
+            # ❗左内边距给图标留呼吸空间：默认图标贴着高亮块左沿（x≈14），
+            #   看着像顶到窗口边；padding-left 只缩进图标/文字，高亮块位置不变。
+            "QListWidget::item { height:44px; margin:2px 10px; padding-left:10px;"
+            " border-radius:8px; color:#55606b; font-size:14px; }"
             "QListWidget::item:hover { background:#edf1f4; }"
             "QListWidget::item:selected { background:#e4eff9; color:#1f6fb2; }"
         )
-        for icon, name in self.NAV_ITEMS:
-            item = QListWidgetItem(f"  {icon}    {name}")
+        for paths, name in self.NAV_ITEMS:
+            item = QListWidgetItem(f" {name}")
+            item.setIcon(QIcon(_svg_pixmap(paths, "#8A99A8", 16)))
             item.setSizeHint(QSize(0, 44))
             self.nav.addItem(item)
         self.nav.currentRowChanged.connect(self._on_nav)
@@ -2583,6 +6430,7 @@ class MorePage(QWidget):
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self._scroll(self._page_personalize()))
+        self.stack.addWidget(self._scroll(self._page_models()))
         self.stack.addWidget(self._scroll(self._page_about()))
         self.stack.addWidget(self._scroll(self._page_update()))
         self.stack.addWidget(self._scroll(self._page_feedback()))
@@ -2594,9 +6442,15 @@ class MorePage(QWidget):
         self.setLayout(root)
 
     def _on_nav(self, row):
-        """侧栏切换 → 右侧只显示对应板块。"""
+        """侧栏切换 → 右侧只显示对应板块；同时把选中项图标染成主色。"""
         if 0 <= row < self.stack.count():
             self.stack.setCurrentIndex(row)
+        for i, (paths, _name) in enumerate(self.NAV_ITEMS):
+            try:
+                self.nav.item(i).setIcon(QIcon(_svg_pixmap(
+                    paths, D_ACCENT_DEEP if i == row else "#8A99A8", 16)))
+            except Exception:
+                pass
 
     # ---------- 通用小组件 ----------
     def _page(self):
@@ -2761,22 +6615,27 @@ class MorePage(QWidget):
         row.setSpacing(10)
         lb = QLabel("字体")
         lb.setStyleSheet("font-size:14px; color:#2c3e50;")
-        lb.setFixedWidth(self.LABEL_W)
+        # ❗不套 LABEL_W(96) 固定宽：只有两个字，右边会空出一大截（用户 11-14 指出），
+        #    这里按文字自适应，只留 row 的 10px 间距；其他设置行仍保持冒号对齐。
+        lb.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         row.addWidget(lb)
 
         self.cmb_font = FluentSelect(min_width=300)
-        cur = _UI_FONT.get("choice")
-        sel = 0
-        for i, (label, fam) in enumerate(_available_font_choices()):
-            self.cmb_font.addItem(label, fam)
-            if fam == cur:
-                sel = i
-        self.cmb_font.setCurrentIndex(sel)
+        self._refresh_font_combo()
         # 先设好当前项再接信号，避免构造期就触发一次保存
         self.cmb_font.changed.connect(self._on_font_changed)
         row.addWidget(self.cmb_font)
+        self.btn_font_dl = self._ghost_btn("下载鸿蒙字体", self._on_download_font)
+        row.addWidget(self.btn_font_dl)
+        row.addWidget(self._ghost_btn("本地导入…", self._on_import_font))
         row.addStretch(1)
         cv.addLayout(row)
+
+        font_hint = QLabel("鸿蒙字体为可选下载（约 16MB，不随安装包分发）；下载不通时"
+                           "可用「本地导入」选择已有的 .ttf 文件。")
+        font_hint.setWordWrap(True)
+        font_hint.setStyleSheet("font-size:12px; color:#8A98A6; background:transparent;")
+        cv.addWidget(font_hint)
 
         pv = QLabel("预览")
         pv.setStyleSheet("font-size:13px; color:#6b7785;")
@@ -2808,6 +6667,304 @@ class MorePage(QWidget):
         """字体下拉变更 → 立即应用 + 保存（失败时只打日志，不打断用户）。"""
         if not self.main.set_ui_font(fam):
             print("[FONT] ⚠️ 切换失败，字体保持原样")
+
+    def _refresh_font_combo(self):
+        """按当前已安装字体重建下拉（下载/导入后调用）。
+
+        FluentSelect.setCurrentIndex 默认不 emit，重建过程不会误触发保存。
+        """
+        cur = _UI_FONT.get("choice")
+        self.cmb_font.clearItems()
+        sel = 0
+        for i, (label, fam) in enumerate(_available_font_choices()):
+            self.cmb_font.addItem(label, fam)
+            if fam == cur:
+                sel = i
+        self.cmb_font.setCurrentIndex(sel)
+
+    def _on_download_font(self):
+        """鸿蒙字体按需下载：放后台线程，UI 只显示「下载中…」。"""
+        print("[FONT] 用户点击「下载鸿蒙字体」")
+        if harmonyos_font_installed():
+            FluentMessageDialog(self, "字体", "鸿蒙字体已安装，直接在下拉里选择即可。").exec_()
+            return
+        self.btn_font_dl.setEnabled(False)
+        self.btn_font_dl.setText("下载中…")
+
+        state = {}
+
+        def work():
+            try:
+                ok, msg = install_harmonyos_fonts()
+            except Exception as e:
+                ok, msg = False, f"{type(e).__name__}: {e}"
+            state["result"] = (ok, msg)
+
+        # ❗QTimer.singleShot 不能在工作线程里调：那个线程没有 Qt 事件循环，
+        #    定时器永远不触发 → 下载完了按钮还卡「下载中…」、不弹提示、下拉不刷新
+        #    （用户 17:38 截图实锤）。改成主线程创建并驱动的轮询，结果由 state 带回。
+        poll = QTimer(self)
+        poll.setInterval(150)
+
+        def _check():
+            if "result" not in state:
+                return
+            poll.stop()
+            poll.deleteLater()
+            ok, msg = state["result"]
+            print(f"[FONT] 安装结果: ok={ok} msg={msg}")
+            self._after_font_install(ok, msg)
+
+        poll.timeout.connect(_check)
+        poll.start()
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_import_font(self):
+        """下载源不通时的兜底：从本地已有 .ttf 导入（用户手上通常就有）。"""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择字体文件（可多选 Regular / Medium）", "",
+            "字体文件 (*.ttf *.otf)")
+        if paths:
+            print(f"[FONT] 本地导入 {len(paths)} 个文件: {paths}")
+            ok, msg = import_local_fonts(paths)
+            self._after_font_install(ok, msg)
+
+    def _after_font_install(self, ok, msg):
+        if hasattr(self, "btn_font_dl"):
+            self.btn_font_dl.setEnabled(True)
+            self.btn_font_dl.setText("下载鸿蒙字体")
+        # 下载线程里已注册过一次；这里在主线程补注册，确保 QFontDatabase 的
+        # 调用发生在 GUI 线程，下拉也能立刻列出鸿蒙项。
+        if ok:
+            _load_app_fonts()
+        self._refresh_font_combo()
+        FluentMessageDialog(self, "字体", msg).exec_()
+
+    # ------------------ 模型检查（vosk / bge / mpv） ------------------
+    def _page_models(self):
+        """组件状态 + 存放路径管理。
+
+        三个组件都不随安装包分发，首次启动按需下载；这里可以查看各自是否装好、
+        版本/体积、所在目录，改存放根目录（改完立即逐个校验），以及单独重装。
+        """
+        w, v = self._page()
+        v.addWidget(self._heading("模型检查"))
+        v.addWidget(self._para(
+            "语音识别、语义评分、播放这三个组件不随安装包分发，首次启动时按需下载；"
+            "下载一次即可离线使用。这里可查看状态与版本、更改存放目录、单独重装。",
+            size=13, color="#7f8c8d"))
+
+        # ---- 存放路径 ----
+        v.addWidget(self._sub("存放路径"))
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.ed_model_root = QLineEdit()
+        self.ed_model_root.setReadOnly(False)
+        self.ed_model_root.setPlaceholderText("选择组件存放的根目录")
+        self.ed_model_root.setStyleSheet(
+            "QLineEdit { border:1px solid #d5dee6; border-radius:8px; padding:7px 10px;"
+            " background:white; color:#2c3e50; font-size:13px; }"
+            "QLineEdit:focus { border:1px solid #66CCFF; }")
+        self.ed_model_root.setMinimumHeight(36)
+        btn_browse = self._ghost_btn("浏览…", self._browse_model_root)
+        btn_apply = self._ghost_btn("应用并校验", self._apply_model_root, primary=True)
+        row.addWidget(self.ed_model_root, 1)
+        row.addWidget(btn_browse)
+        row.addWidget(btn_apply)
+        v.addLayout(row)
+        v.addWidget(self._para(
+            "默认与程序同目录（和 recordings / history 同级）；程序目录不可写时自动改到"
+            " %LOCALAPPDATA%\\SoloTalk\\models。改到新目录后会立即校验三个组件是否完好，"
+            "缺失的可直接下载到新目录。"
+            "想让某个组件单独放（比如 bge 放移动硬盘），用该组件卡片上的「更改路径」——"
+            "单独指定的优先于上面的统一路径。", size=12, color="#7f8c8d"))
+        self.lb_model_hint = self._para("", size=12, color="#7f8c8d")
+        v.addWidget(self.lb_model_hint)
+
+        # ---- 组件卡片（每次刷新重建）----
+        v.addSpacing(4)
+        self.box_model_cards = QVBoxLayout()
+        self.box_model_cards.setSpacing(10)
+        v.addLayout(self.box_model_cards)
+
+        btn_refresh = self._ghost_btn("重新检测", self._refresh_model_page)
+        rrow = QHBoxLayout()
+        rrow.addStretch(1)
+        rrow.addWidget(btn_refresh)
+        v.addLayout(rrow)
+        v.addStretch(1)
+
+        self._refresh_model_page()
+        return w
+
+    def _ghost_btn(self, label, slot, primary=False):
+        b = QPushButton(label)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(36)
+        b.setMinimumWidth(116)   # 「浏览… / 打开目录 / 手动下载页」5 字按钮不能被压成省略号
+        _bind_font(b, 13, medium=primary)
+        b.setStyleSheet(FluentMessageDialog._btn_qss("primary" if primary else "secondary"))
+        # ❗不能写 clicked.connect(slot)：PyQt 会把 clicked 的 checked(bool) 当作位置参数传进去，
+        #   槽函数里那个"默认值参数"（如 _u=st["home"]）会被 False 顶掉 → 点了没反应。
+        #   实测：def slot(_u="HOME") 接 clicked → 收到 False。必须用 lambda 吞掉这个 bool。
+        b.clicked.connect(lambda _checked=False: slot())
+        return b
+
+    def _clear_layout(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            else:
+                sub = it.layout()
+                if sub is not None:
+                    self._clear_layout(sub)
+
+    def _refresh_model_page(self):
+        """重新读取三个组件状态并重建卡片（改路径 / 下载 / 手动检测后调用）。"""
+        try:
+            root = get_model_root()
+        except Exception:
+            root = ""
+        if hasattr(self, "ed_model_root"):
+            self.ed_model_root.setText(root)
+        if not hasattr(self, "box_model_cards"):
+            return
+        self._clear_layout(self.box_model_cards)
+        oks = []
+        for key in COMPONENT_ORDER:
+            try:
+                st = component_status(key)
+            except Exception as e:
+                print(f"[MODEL] 状态检查失败 {key}: {e}")
+                continue
+            oks.append((COMPONENT_META[key]["name"], st["ok"]))
+            self.box_model_cards.addWidget(self._model_card(st))
+        if hasattr(self, "lb_model_hint"):
+            if oks:
+                good = sum(1 for _, ok in oks if ok)
+                miss = "、".join(n for n, ok in oks if not ok)
+                self.lb_model_hint.setText(
+                    f"已校验：{good}/{len(oks)} 个组件就位"
+                    + (f"；缺失 {miss}，可在下方点「下载」安装到当前目录。" if miss else "。"))
+            else:
+                self.lb_model_hint.setText("")
+
+    def _model_card(self, st):
+        card = QFrame()
+        card.setObjectName("mcCard")
+        card.setStyleSheet(
+            f"QFrame#mcCard {{ background:{D_CARD}; border:1px solid {D_BD};"
+            f" border-radius:12px; }}")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(7)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(_d_label(st["name"], 15, D_TEXT, medium=True, wrap=False))
+        head.addStretch(1)
+        ok = bool(st["ok"])
+        chip = QLabel("正常" if ok else "未安装")
+        chip.setAlignment(Qt.AlignCenter)
+        chip.setFixedSize(62, 24)
+        _bind_font(chip, 12)
+        bg, fg, bd = (("#E7F6EC", "#1E8449", "#B7E1C7") if ok
+                      else ("#FDECEC", "#C0392B", "#F5C6C6"))
+        chip.setStyleSheet(
+            f"background:{bg}; color:{fg}; border:1px solid {bd}; border-radius:12px;")
+        head.addWidget(chip)
+        lay.addLayout(head)
+
+        lay.addWidget(_d_label(st["desc"], 12, D_MUTED, wrap=True))
+        # vosk / bge 的「体积」要真去扫目录（vosk 几千个小文件、bge 143MB），
+        # 放在这里按需统计：component_status() 是每个组件都要跑的，加进去会拖慢启动自检。
+        _ver = st["version"]
+        if ok and st["key"] in ("vosk", "bge") and os.path.isdir(st["path"] or ""):
+            _sz = _human_size(_dir_size(st["path"]))
+            if _sz:
+                _ver = f"{_ver} · {_sz}"
+        lay.addWidget(_d_label(f"版本 / 体积：{_ver}", 12, D_SUB, wrap=True))
+        path_lb = _d_label(f"路径：{st['path'] or '—'}"
+                           f"{'（单独指定）' if st.get('custom') else ''}",
+                           12, D_SUB, wrap=True)
+        path_lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(path_lb)
+        if not ok:
+            lay.addWidget(_d_label(f"说明：{st['detail']}", 12, "#C0392B", wrap=True))
+
+        brow = QHBoxLayout()
+        brow.setSpacing(10)
+        brow.addStretch(1)
+        key = st["key"]
+
+        def _download(_k=key):
+            dlg = ModelSetupDialog([_k], self)
+            dlg.exec_()
+            self._refresh_model_page()
+
+        def _open_dir(_p=st["path"]):
+            d = _p if os.path.isdir(_p or "") else get_model_root()
+            if not os.path.isdir(d):
+                FluentMessageDialog(self, "目录不存在", f"目录不存在：{d}",
+                                    buttons=(("知道了", "primary", "ok"),)).exec_()
+                return
+            QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+
+        def _manual(_u=st["home"]):
+            if _u:
+                QDesktopServices.openUrl(QUrl(_u))
+
+        def _pick_dir(_k=key):
+            cur = st["path"] or get_component_root(_k)
+            d = QFileDialog.getExistingDirectory(
+                self, f"选择「{COMPONENT_META[_k]['name']}」的存放位置",
+                cur if os.path.isdir(cur or "") else (get_model_root() or _BASE_DIR))
+            if not d:
+                return
+            ok, msg = set_component_root(_k, d)
+            self._refresh_model_page()
+            if not ok:
+                FluentMessageDialog(self, "切换失败", msg, icon=D_ICON_WARN,
+                                    buttons=(("知道了", "primary", "ok"),)).exec_()
+
+        def _reset_dir(_k=key):
+            clear_component_root(_k)
+            self._refresh_model_page()
+
+        brow.addWidget(self._ghost_btn("下载" if not ok else "重新下载", _download,
+                                       primary=not ok))
+        brow.addWidget(self._ghost_btn("打开目录", _open_dir))
+        brow.addWidget(self._ghost_btn("更改路径", _pick_dir))
+        if st.get("custom"):
+            brow.addWidget(self._ghost_btn("恢复默认", _reset_dir))
+        # 已就绪的组件不需要「手动下载页」——留着只会让人以为它没装好（2026-10-31）
+        if not ok:
+            brow.addWidget(self._ghost_btn("手动下载页", _manual))
+        lay.addLayout(brow)
+        return card
+
+    def _browse_model_root(self):
+        cur = self.ed_model_root.text().strip() or _BASE_DIR
+        d = QFileDialog.getExistingDirectory(self, "选择组件存放目录", cur)
+        if not d:
+            return
+        self.ed_model_root.setText(d)
+        self._apply_model_root()
+
+    def _apply_model_root(self):
+        path = self.ed_model_root.text().strip()
+        ok, msg = set_model_root(path)
+        self._refresh_model_page()
+        if not ok:
+            FluentMessageDialog(self, "切换失败", msg,
+                                informative="请选择已存在且可写的目录。",
+                                icon=D_ICON_WARN,
+                                buttons=(("知道了", "primary", "ok"),)).exec_()
+            return
+        print(f"[MODEL] 用户修改组件存放目录：{msg}")
 
     def _page_about(self):
         w, v = self._page()
@@ -2863,7 +7020,8 @@ class MorePage(QWidget):
     def _page_update(self):
         w, v = self._page()
         v.addWidget(self._heading("版本更新"))
-        v.addWidget(self._para("仅提示新版本，不自动下载或替换；需要时前往发布页手动下载。",
+        v.addWidget(self._para("发现新版本后可点「立即更新」自动下载并安装（装好后程序自动重新打开）；"
+                               "也可以前往发布页手动下载。更新不会动你的题包、录音和历史记录。",
                                size=13, color="#7f8c8d"))
 
         # 平铺文字，不加卡片外框
@@ -3017,54 +7175,606 @@ class MorePage(QWidget):
 
 
 # ------------------ 编辑模式 ------------------
+# ══════════════════ 编辑模式：Fluent 小工具（2026-11-01 重做 UI）══════════════════
+# 原来是一整行挤满「名称/作者/匿名 + 四个原生按钮」，Part 用原生 QTabWidget、
+# 表单用裸 QFormLayout —— 观感与首页那套白卡 + 天蓝主色完全不是一个体系。
+# 这里统一成：圆形图标标题 + 白卡 + 「左标签右控件」对齐的表单行 + 分段切换。
+
+def _ed_icon(paths=None, box=36, size=20, color=None):
+    """圆形浅蓝底 + 单色线性图标（首页磁贴同款）。"""
+    lb = QLabel()
+    lb.setFixedSize(box, box)
+    lb.setAlignment(Qt.AlignCenter)
+    lb.setStyleSheet(f"background:{D_ACCENT_SOFT}; border-radius:{box // 2}px;")
+    lb.setPixmap(_svg_pixmap(paths or D_ICON_EDIT, color or D_ACCENT_DEEP, size))
+    return lb
+
+
+def _ed_mini_btn(text, slot=None, icon=None, square=False):
+    """白底描边小按钮。square=True → 32×32 纯图标方钮（+/- 增减标准答案），
+    配色/圆角/描边/hover/disabled 与「选择音频」「清除」完全同一套。"""
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFixedHeight(32)
+    if square:
+        b.setFixedWidth(32)
+    if icon:
+        try:
+            b.setIcon(QIcon(_svg_pixmap(icon, D_ACCENT_DEEP, 15)))
+            b.setIconSize(QSize(15, 15))
+        except Exception:
+            pass
+    _bind_font(b, 12)
+    pad = "padding:0;" if square else "padding:0 14px;"
+    b.setStyleSheet(
+        f"QPushButton {{ background:{D_CARD}; border:1px solid {D_BD}; border-radius:8px;"
+        f" {pad} color:{D_SUB}; }}"
+        f"QPushButton:hover {{ background:#F4F9FD; border-color:{D_ACCENT};"
+        f" color:{D_ACCENT_DEEP}; }}"
+        f"QPushButton:disabled {{ background:#F2F4F7; border-color:#E3E8ED;"
+        f" color:{D_MUTED}; }}")
+    if slot is not None:
+        # ❗clicked 会带一个 checked(bool) 位置参数，必须 lambda 吞掉
+        b.clicked.connect(lambda _c=False: slot())
+    return b
+
+
+def _ed_primary_btn(text, slot=None):
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    # ❗跟旁边的「新建/打开 .solo/返回主页」一样高（32px）：以前是 38px，
+    #   四个按钮一排时主按钮明显鼓出来一截（2026-11-06 截图反馈）。
+    b.setFixedHeight(32)
+    _bind_font(b, 12, medium=True)
+    b.setStyleSheet(
+        f"QPushButton {{ background:{D_ACCENT_DEEP}; border:none; border-radius:10px;"
+        f" padding:0 22px; color:#FFFFFF; font-weight:bold; }}"
+        f"QPushButton:hover {{ background:{D_ACCENT}; }}"
+        f"QPushButton:disabled {{ background:#B9C6D2; }}")
+    if slot is not None:
+        b.clicked.connect(lambda _c=False: slot())
+    return b
+
+
+def _ed_form_row(label_text, field, label_w=110, top=False):
+    """「左标签 + 右控件」一行 —— 标签定宽右对齐，控件统一左端对齐，整页一列到底。"""
+    w = QWidget()
+    w.setStyleSheet("background:transparent;")
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(14)
+    lb = _d_label(label_text, 13, D_SUB, wrap=False)
+    lb.setFixedWidth(label_w)
+    lb.setAlignment((Qt.AlignRight | Qt.AlignTop) if top
+                    else (Qt.AlignRight | Qt.AlignVCenter))
+    h.addWidget(lb, 0)
+    h.addWidget(field, 1)
+    return w
+
+
+# 编辑页输入控件统一外观（全局 QSS 那条 border:#bdc3c7 / radius:4px 太"原生"，这里覆盖掉）
+_ED_FIELD_QSS = (
+    f"QLineEdit, QTextEdit {{ background:#FFFFFF; border:1px solid {D_BD};"
+    f" border-radius:8px; padding:5px 10px; color:{D_TEXT};"
+    f" selection-background-color:{D_ACCENT}; }}"
+    f"QLineEdit:hover, QTextEdit:hover {{ border-color:{D_ACCENT}; }}"
+    f"QLineEdit:focus, QTextEdit:focus {{ border:1px solid {D_ACCENT_DEEP};"
+    f" background:#FCFEFF; }}"
+    f"QLineEdit:read-only, QTextEdit:read-only {{ background:#F6F8FA; color:{D_SUB}; }}"
+)
+
+
+def _ed_line_edit(text="", placeholder="", height=30):
+    """单行输入：30px 高、白底 8px 圆角、聚焦变主色描边。"""
+    e = QLineEdit(text)
+    if placeholder:
+        e.setPlaceholderText(placeholder)
+    e.setFixedHeight(height)
+    _bind_font(e, 13)
+    e.setStyleSheet(_ED_FIELD_QSS)
+    return e
+
+
+class _PlainTextEdit(QTextEdit):
+    """多行输入框：粘贴 / 拖进来的内容**一律只取纯文本**。
+
+    为什么不能直接用 QTextEdit：它默认按「最丰富的可用类型」插入，从 Word、网页、
+    微信里复制一段带格式的文字，会连带字体、字号、颜色、底色、行距一起进来，而且
+    QTextEdit 会把它存成 HTML —— 保存进 .solo 就是一堆 `<span style="...">`，学生
+    端显示出来花里胡哨，甚至出现浅色字看不见（2026-11-21 反馈「粘贴默认纯文本」）。
+
+    这里只覆盖 insertFromMimeData：粘贴、拖放、中键选择都走这一条路径，统一取
+    `mime.text()` 插入。纯图片之类没有文本的剪贴板内容直接忽略，免得塞进一个看不见
+    的内嵌对象。
+    """
+
+    def insertFromMimeData(self, source):
+        if source is None:
+            return
+        if source.hasText():
+            self.insertPlainText(source.text())
+
+    def canInsertFromMimeData(self, source):
+        # 只认纯文本：paste 动作的可选状态、拖放的可接受提示都跟着这个走
+        return bool(source is not None and source.hasText())
+
+
+def _ed_text_edit(placeholder="", min_h=0):
+    """多行输入：同上外观（QTextEdit 的 padding 会撑开内容，单独给一份）。"""
+    t = _PlainTextEdit()
+    if placeholder:
+        t.setPlaceholderText(placeholder)
+    if min_h:
+        t.setMinimumHeight(min_h)
+    _bind_font(t, 13)
+    t.setStyleSheet(_ED_FIELD_QSS)
+    return t
+
+
+_ED_TICK_PATH = None
+
+
+def _ed_tick_image(color="#FFFFFF", box=16):
+    """勾选框里的白色对勾图片（运行时画一张 png 放临时目录，路径缓存复用）。
+
+    ❗Qt 的坑：只要给 `QCheckBox::indicator` 设了 background/border，Qt 就**不再绘制**
+    原生那支对勾 —— 结果是「勾选了却只剩一个实心蓝方块」（2026-11-01 编辑页实拍）。
+    必须用 `image:` 自己贴；而 Qt 的 QSS 不支持 data URI，只能落到真实文件。
+    """
+    global _ED_TICK_PATH
+    if _ED_TICK_PATH:
+        return _ED_TICK_PATH
+    try:
+        p = os.path.join(tempfile.gettempdir(), "_solotalk_cb_tick.png").replace("\\", "/")
+        pm = QPixmap(box, box)
+        pm.fill(Qt.transparent)
+        ptr = QPainter(pm)
+        ptr.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(color))
+        pen.setWidth(2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        ptr.setPen(pen)
+        ptr.drawLine(QPointF(3.5, 8.5), QPointF(6.5, 11.5))
+        ptr.drawLine(QPointF(6.5, 11.5), QPointF(12.5, 4.5))
+        ptr.end()
+        pm.save(p)
+        _ED_TICK_PATH = p if os.path.isfile(p) else ""
+    except Exception:
+        _ED_TICK_PATH = ""
+    return _ED_TICK_PATH
+
+
+def _ed_check(text, checked=False):
+    """美化后的复选框（原生 QCheckBox 的方框 + 蓝块观感跟白卡不搭）。"""
+    cb = QCheckBox(text)
+    cb.setCursor(Qt.PointingHandCursor)
+    _bind_font(cb, 13)
+    cb.setChecked(checked)
+    _tick = _ed_tick_image()
+    _tick_qss = f' image:url("{_tick}");' if _tick else ""
+    cb.setStyleSheet(
+        f"QCheckBox {{ background:transparent; color:{D_SUB}; spacing:7px; }}"
+        f"QCheckBox::indicator {{ width:16px; height:16px;"
+        f" border:1px solid #C9D6E0; border-radius:4px; background:#FFFFFF; }}"
+        f"QCheckBox::indicator:hover {{ border:1px solid {D_ACCENT}; }}"
+        f"QCheckBox::indicator:checked {{ background:{D_ACCENT_DEEP};"
+        f" border:1px solid {D_ACCENT_DEEP};{_tick_qss} }}"
+        f"QCheckBox:disabled {{ color:{D_MUTED}; }}")
+    return cb
+
+
+def _ed_sub_title(text):
+    """小节标题：蓝色 ▍ + 加粗文字（与「更多」页同一套）。"""
+    lb = QLabel(f"<span style='color:{D_ACCENT_DEEP}'>▍</span>{_esc(text)}")
+    lb.setTextFormat(Qt.RichText)
+    _bind_font(lb, 13, medium=True)
+    lb.setStyleSheet("background:transparent;")
+    return lb
+
+
+def _ed_audio_row(choose_slot=None, clear_slot=None, empty_text="未选择音频",
+                  choose_text="选择音频", with_clear=True):
+    """「文件名 + 选择音频 + 清除」一行。
+
+    返回 **(行控件, 文件名标签, 选择按钮, 清除按钮)** —— 把按钮也交回去，
+    是因为循环里要绑 `i`（`lambda i=i, lb=...` 作为参数传进来的话，
+    `lb` 在实参求值时还没赋值 → UnboundLocalError）。
+    """
+    row = QWidget()
+    row.setStyleSheet("background:transparent;")
+    h = QHBoxLayout(row)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(8)
+    lb = _d_label(empty_text, 12, D_MUTED, wrap=False)
+    h.addWidget(lb, 1)
+    btn_choose = _ed_mini_btn(choose_text, choose_slot, icon=D_ICON_UPLOAD)
+    h.addWidget(btn_choose)
+    btn_clear = None
+    if with_clear:                      # Part C 不需要「清除」，传 with_clear=False
+        btn_clear = _ed_mini_btn("清除", clear_slot)
+        h.addWidget(btn_clear)
+    return row, lb, btn_choose, btn_clear
+
+
+class _AspectImageLabel(QLabel):
+    """等比显示图片（不拉伸变形）：容器尺寸变化时自动重算缩放。
+
+    编辑器预览和练习页「情景介绍」共用；空图时保持空白，由外层显示占位提示。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._src = QPixmap()
+        self.setAlignment(Qt.AlignCenter)
+        # ❗QLabel 的 sizeHint 默认等于 pixmap 原始尺寸 —— 不压住的话，
+        #   QStackedWidget 会把「情景介绍」整行撑成 640×400（2026-11-07 实拍）。
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+
+    def sizeHint(self):
+        return QSize(160, 100)
+
+    def set_source(self, path):
+        self._src = QPixmap(path) if path and os.path.isfile(path) else QPixmap()
+        self._apply()
+
+    def is_valid(self):
+        return not self._src.isNull()
+
+    def _apply(self):
+        if self._src.isNull() or self.width() <= 12 or self.height() <= 12:
+            self.setPixmap(QPixmap())
+            return
+        self.setPixmap(self._src.scaled(
+            max(1, self.width() - 12), max(1, self.height() - 12),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._apply()
+
+
+class _EdImagePicker(QFrame):
+    """情景介绍配图：预览 + 「选择图片 / 清除」。
+
+    按钮走全局 `_ed_mini_btn`（32px、白底描边、单色 SVG 图标），
+    和「选择音频」「清除」同一套；空态给一句说明，避免右侧看着像坏掉的空白框。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("edImagePicker")
+        self._path = None
+        self.setFixedWidth(250)
+        self.setMinimumHeight(160)
+        self.setStyleSheet(
+            "#edImagePicker { background:#FFFFFF; border:1px dashed #C9D6E0;"
+            " border-radius:10px; }")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        self.stack = QStackedWidget()
+        self.stack.setStyleSheet("background:transparent;")
+        empty = QWidget()
+        ev = QVBoxLayout(empty)
+        ev.setContentsMargins(0, 0, 0, 0)
+        ev.setSpacing(6)
+        icon = QLabel()
+        icon.setAlignment(Qt.AlignCenter)
+        icon.setPixmap(_svg_pixmap(D_ICON_IMAGE, D_MUTED, 26))
+        tip = QLabel("可添加情景介绍图片<br>练习时优先显示图片")
+        tip.setTextFormat(Qt.RichText)
+        tip.setAlignment(Qt.AlignCenter)
+        _bind_font(tip, 12)
+        tip.setStyleSheet(f"color:{D_SUB}; background:transparent;")
+        ev.addStretch(1)
+        ev.addWidget(icon)
+        ev.addWidget(tip)
+        ev.addStretch(1)
+        self.image_view = _AspectImageLabel()
+        self.image_view.setStyleSheet("background:transparent;")
+        self.stack.addWidget(empty)
+        self.stack.addWidget(self.image_view)
+        v.addWidget(self.stack, 1)
+
+        row = QWidget()
+        row.setStyleSheet("background:transparent;")
+        rh = QHBoxLayout(row)
+        rh.setContentsMargins(0, 0, 0, 0)
+        rh.setSpacing(8)
+        self.btn_choose = _ed_mini_btn("选择图片", icon=D_ICON_IMAGE)
+        self.btn_clear = _ed_mini_btn("清除")
+        # ❗clicked 会把 checked(bool) 当位置参数传进来，一律先吞掉
+        self.btn_choose.clicked.connect(lambda _c=False: self.choose())
+        self.btn_clear.clicked.connect(lambda _c=False: self.clear())
+        rh.addWidget(self.btn_choose, 1)
+        rh.addWidget(self.btn_clear, 1)
+        v.addWidget(row, 0)
+        self.set_path(None)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.image_view._apply()      # 首次显示时 label 才有真实尺寸
+
+    def path(self):
+        return self._path
+
+    def set_path(self, path):
+        self._path = path or None
+        ok = bool(self._path and os.path.isfile(self._path))
+        self.image_view.set_source(self._path if ok else None)
+        ok = ok and self.image_view.is_valid()
+        self.stack.setCurrentIndex(1 if ok else 0)
+        self.btn_clear.setEnabled(bool(self._path))
+        self.setToolTip(self._path or "")
+
+    def choose(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择情景介绍图片", "",
+            "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp)")
+        if not path:
+            return None
+        self.set_path(path)
+        return path
+
+    def clear(self):
+        self.set_path(None)
+
+
+class _EdAnswerList(QWidget):
+    """一题的多条「标准答案」（2026-11-06）。
+
+    每行右侧两个 32px 方钮（与全局小按钮同款样式）：
+      +  在本行下面插入一条新的标准答案；
+      -  删除本行（只剩一条时禁用，永远不会变成「没有答案输入框」）。
+    第 1 行显示「标准答案」标签，后续行标签留空但占位，保证所有输入框左端对齐。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("background:transparent;")
+        self._v = QVBoxLayout(self)
+        self._v.setContentsMargins(0, 0, 0, 0)
+        self._v.setSpacing(8)
+        self._rows = []          # [(行控件, 标签, 输入框, +钮, -钮)]
+        self._insert(0, "", focus=False)
+
+    def _insert(self, idx, text="", focus=True):
+        edit = _ed_line_edit(text, placeholder="标准答案（隐藏，用于批改）")
+        plus = _ed_mini_btn("", icon=D_ICON_PLUS, square=True)
+        plus.setToolTip("在下面增加一条标准答案")
+        minus = _ed_mini_btn("", icon=D_ICON_MINUS, square=True)
+        minus.setToolTip("删除这条标准答案")
+        field = QWidget()
+        field.setStyleSheet("background:transparent;")
+        h = QHBoxLayout(field)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
+        h.addWidget(edit, 1)
+        h.addWidget(plus)
+        h.addWidget(minus)
+        row = _ed_form_row("", field)
+        lab = row.findChild(QLabel)
+        # ❗clicked 会把 checked(bool) 当位置参数传进来 → 一律先吞掉
+        plus.clicked.connect(lambda _c=False, w=row: self._add_below(w))
+        minus.clicked.connect(lambda _c=False, w=row: self._remove(w))
+        self._v.insertWidget(idx, row)
+        self._rows.insert(idx, (row, lab, edit, plus, minus))
+        self._sync()
+        if focus:
+            edit.setFocus()
+
+    def _idx_of(self, w):
+        return next((k for k, r in enumerate(self._rows) if r[0] is w), -1)
+
+    def _add_below(self, w):
+        k = self._idx_of(w)
+        if k >= 0:
+            self._insert(k + 1, "")
+
+    def _remove(self, w):
+        k = self._idx_of(w)
+        if k < 0 or len(self._rows) <= 1:
+            return
+        row = self._rows[k][0]
+        self._v.removeWidget(row)
+        row.setParent(None)
+        row.deleteLater()
+        self._rows.pop(k)
+        self._sync()
+
+    def _sync(self):
+        n = len(self._rows)
+        for k, (_row, lab, _edit, _plus, minus) in enumerate(self._rows):
+            if lab is not None:
+                lab.setText(f"<span style='color:{D_SUB}'>标准答案</span>" if k == 0 else "")
+            minus.setEnabled(n > 1)
+
+    def values(self):
+        return [e.text().strip() for _r, _l, e, _p, _m in self._rows]
+
+    def set_values(self, values):
+        """刷新题目包时整组重建（老包只有 hidden_answer → 一条）。"""
+        for row, *_ in self._rows:
+            self._v.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self._rows.clear()
+        vals = [str(v) for v in (values or [])] or [""]
+        for i, v in enumerate(vals):
+            self._insert(i, v, focus=False)
+
+
+def _ed_scroll(body_layout_widget):
+    """把内容塞进一个无边框滚动区（背景透明，跟着页面渐变）。"""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}"
+                         "QScrollArea>QWidget>QWidget{background:transparent;}")
+    scroll.viewport().setStyleSheet("background:transparent;")
+    scroll.setWidget(body_layout_widget)
+    _SmoothScroll(scroll)          # 运行时新建的滚动区要手动挂缓动滚动
+    return scroll
+
+
+class _EdSegBar(QFrame):
+    """Part 切换：贴在下方内容面板顶部的「文档标签页」。
+
+    2026-11-06 改：原来是浮在渐变背景上的胶囊底槽，与下方白卡之间还隔了 14px，
+    看着像两件不相干的东西；现在改成 QTabWidget 那种「标签长在卡片上」的观感 ——
+    方底 + 圆上角，选中标签白底盖住分隔线，与下面的面板连成一体。
+    """
+
+    changed = pyqtSignal(int)
+
+    def __init__(self, items, icons=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("edTabs")
+        self._icons = list(icons) if icons else None
+        self._btns = []
+        self._idx = -1
+        self.setStyleSheet(
+            "#edTabs { background:transparent; border:none; }")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 10, 14, 0)
+        lay.setSpacing(2)
+        for i, text in enumerate(items):
+            b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(32)
+            b.setCheckable(True)
+            _bind_font(b, 13)
+            b.clicked.connect(lambda _c=False, i=i: self._pick(i))
+            lay.addWidget(b)
+            self._btns.append(b)
+        # 分隔线由「每个标签自己的下边框 + 右侧补白的下边框」拼出来：
+        # 选中标签的下边框是白色 → 线自然在它下面断开（QTabWidget 那种观感），
+        # 比给整个容器画一条 border-bottom（会穿过选中标签）干净。
+        rule = QFrame()
+        rule.setObjectName("edTabRule")
+        rule.setFixedHeight(32)
+        rule.setStyleSheet(
+            f"#edTabRule{{background:transparent;border:none;"
+            f" border-bottom:1px solid {D_BD};}}")
+        lay.addWidget(rule, 1)
+        self.set_current(0)
+
+    def _pick(self, i):
+        if i == self._idx:
+            return
+        self.set_current(i)
+        self.changed.emit(i)
+
+    def set_current(self, i):
+        if not (0 <= i < len(self._btns)):
+            return
+        self._idx = i
+        for k, b in enumerate(self._btns):
+            on = (k == i)
+            b.setChecked(on)
+            # 选中标签是白底 → 图标用主色（不能再用白色，会看不见）
+            if self._icons and k < len(self._icons) and self._icons[k]:
+                try:
+                    b.setIcon(QIcon(_svg_pixmap(
+                        self._icons[k],
+                        D_ACCENT_DEEP if on else "#8A99A8", 15)))
+                    b.setIconSize(QSize(15, 15))
+                except Exception:
+                    pass
+            if on:
+                b.setStyleSheet(
+                    f"QPushButton {{ background:{D_CARD}; border:1px solid {D_BD};"
+                    f" border-bottom:1px solid {D_CARD};"
+                    f" border-top-left-radius:8px; border-top-right-radius:8px;"
+                    f" padding:0 16px; color:{D_ACCENT_DEEP}; font-weight:bold; }}")
+            else:
+                b.setStyleSheet(
+                    f"QPushButton {{ background:#F1F5F8; border:1px solid {D_BD};"
+                    f" border-top-left-radius:8px; border-top-right-radius:8px;"
+                    f" padding:0 16px; color:{D_SUB}; }}"
+                    f"QPushButton:hover {{ background:#FFFFFF; color:{D_ACCENT_DEEP}; }}")
+
+
 class EditorPage(QWidget):
     def __init__(self, main_window):
         super().__init__()
         self.main = main_window
         self.pkg = self.main.current_package
+        # 上次打开/保存题目包所在目录：保存对话框默认定位到这里，省得每次重新找文件夹
+        self._last_dir = ""
         self.setup_ui()
 
     def setup_ui(self):
-        layout = QVBoxLayout()
-        top_bar = QHBoxLayout()
-        self.name_edit = QLineEdit(self.pkg.meta.get("name", ""))
-        self.name_edit.setPlaceholderText("题目包名称")
-        self.author_edit = QLineEdit(self.pkg.meta.get("author", ""))
-        self.author_edit.setPlaceholderText("题目作者（可选匿名）")
-        self.anonymous_check = QCheckBox("匿名")
-        self.anonymous_check.setChecked(self.pkg.meta.get("anonymous", False))
+        self.setObjectName("edRoot")
+        self.setStyleSheet(
+            f"#edRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 22, 28, 18)
+        root.setSpacing(14)
+
+        # ── 顶部卡片：标题 + 操作按钮 ──
+        head = QFrame()
+        head.setObjectName("edHead")
+        head.setStyleSheet(f"#edHead{{background:{D_CARD};border:1px solid {D_BD};"
+                           f"border-radius:14px;}}")
+        hv = QVBoxLayout(head)
+        hv.setContentsMargins(18, 12, 18, 12)
+        hv.setSpacing(9)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        title_row.addWidget(_ed_icon(D_ICON_EDIT, 36, 20))
+        title_row.addWidget(_d_label("编辑模式", 18, D_TEXT, medium=True, wrap=False))
+        title_row.addStretch(1)
+        title_row.addWidget(_ed_mini_btn("新建", self.new_package))
+        title_row.addWidget(_ed_mini_btn("打开 .solo", self.open_package))
+        title_row.addWidget(_ed_primary_btn("保存", self.save_package))
+        title_row.addWidget(_ed_mini_btn(
+            "返回主页", lambda: self.main.go_to(self.main.home_page)))
+        hv.addLayout(title_row)
+        hv.addWidget(_d_hline())
+
+        # ── 元信息：名称 / 作者 / 匿名（一行排开，控件压到 30px，别把卡片顶高）──
+        self.name_edit = _ed_line_edit(self.pkg.meta.get("name", ""), "题目包名称")
+        self.author_edit = _ed_line_edit(self.pkg.meta.get("author", ""), "题目作者（可选匿名）")
+        self.anonymous_check = _ed_check("匿名", self.pkg.meta.get("anonymous", False))
         if self.pkg.meta.get("author"):
             self.author_edit.setReadOnly(True)
             self.anonymous_check.setEnabled(False)
-        btn_new = QPushButton("新建")
-        btn_open = QPushButton("打开题目包")
-        btn_save = QPushButton("保存")
-        btn_back = QPushButton("返回主页")
-        top_bar.addWidget(QLabel("名称："))
-        top_bar.addWidget(self.name_edit)
-        top_bar.addWidget(QLabel("作者："))
-        top_bar.addWidget(self.author_edit)
-        top_bar.addWidget(self.anonymous_check)
-        top_bar.addWidget(btn_new)
-        top_bar.addWidget(btn_open)
-        top_bar.addWidget(btn_save)
-        top_bar.addStretch()
-        top_bar.addWidget(btn_back)
-        btn_new.clicked.connect(self.new_package)
-        btn_open.clicked.connect(self.open_package)
-        btn_save.clicked.connect(self.save_package)
-        btn_back.clicked.connect(lambda: self.main.go_to(self.main.home_page))
-        layout.addLayout(top_bar)
+        meta = QHBoxLayout()
+        meta.setSpacing(14)
+        meta.addWidget(_ed_form_row("名称", self.name_edit, label_w=44))
+        meta.addWidget(_ed_form_row("作者", self.author_edit, label_w=44), 1)
+        meta.addWidget(self.anonymous_check, 0, Qt.AlignVCenter)
+        hv.addLayout(meta)
+        root.addWidget(head)
 
-        self.tabs = QTabWidget()
+        # ── Part 分段 + 内容栈 ──
         self.partA_widget = PartAEditor(self.pkg)
         self.partB_widget = PartBEditor(self.pkg)
         self.partC_widget = PartCEditor(self.pkg)
-        self.tabs.addTab(self.partA_widget, "Part A 模仿朗读")
-        self.tabs.addTab(self.partB_widget, "Part B 角色扮演")
-        self.tabs.addTab(self.partC_widget, "Part C 故事复述")
-        layout.addWidget(self.tabs)
-        self.setLayout(layout)
+        self.seg = _EdSegBar(["Part A 模仿朗读", "Part B 角色扮演", "Part C 故事复述"],
+                             icons=[D_ICON_MIC, D_ICON_CHAT, D_ICON_DOC])
+        self.stack = QStackedWidget()
+        for w in (self.partA_widget, self.partB_widget, self.partC_widget):
+            self.stack.addWidget(w)
+        self.seg.changed.connect(self.stack.setCurrentIndex)
+        # ── 标签 + 内容共用一个白色面板：标签贴着面板顶部，中间 0 间隙 ──
+        #   原来标签是浮在渐变背景上的胶囊、下面再放一张独立的白卡，中间空 14px；
+        #   现在由面板自己画边框/白底，各 Part 编辑器里那层卡片改成透明（plain=True）。
+        pane = QFrame()
+        pane.setObjectName("edPane")
+        pane.setStyleSheet(
+            f"#edPane{{background:{D_CARD};border:1px solid {D_BD};border-radius:14px;}}")
+        pv = QVBoxLayout(pane)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(0)
+        pv.addWidget(self.seg)
+        pv.addWidget(self.stack, 1)
+        root.addWidget(pane, 1)
 
     def new_package(self):
         self.main.current_package = SoloPackage()
@@ -3081,37 +7791,72 @@ class EditorPage(QWidget):
         self.partB_widget.refresh()
         self.partC_widget.refresh()
 
-    def open_package(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "打开题目包", "",
-            "全部题目包 (*.solo *.zip);;SoloTalk 题目包 (*.solo);;ZIP 压缩包 (*.zip)")
-        if path:
-            try:
-                data, temp_dir, base_dir = _open_package_zip(path)
-                self.pkg.from_dict(data, base_dir=base_dir)
-                self.pkg.meta['temp_dir'] = temp_dir
-                self.name_edit.setText(self.pkg.meta.get("name", ""))
-                self.author_edit.setText(self.pkg.meta.get("author", ""))
-                self.anonymous_check.setChecked(self.pkg.meta.get("anonymous", False))
-                if self.pkg.meta.get("author"):
-                    self.author_edit.setReadOnly(True)
-                    self.anonymous_check.setEnabled(False)
-                else:
-                    self.author_edit.setReadOnly(False)
-                    self.anonymous_check.setEnabled(True)
-                self.partA_widget.refresh()
-                self.partB_widget.refresh()
-                self.partC_widget.refresh()
-            except Exception as e:
-                QMessageBox.critical(self, "错误", f"打开失败：{str(e)}")
+    def open_package(self, path=None):
+        """打开题目包到编辑页；path 由文件关联传入时跳过文件对话框。"""
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "打开题目包", "",
+                "全部题目包 (*.solo *.zip);;SoloTalk 题目包 (*.solo);;ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        try:
+            data, temp_dir, base_dir = _open_package_zip(path)
+            self.pkg.from_dict(data, base_dir=base_dir)
+            self.pkg.meta['temp_dir'] = temp_dir
+            self.pkg.meta["package_file"] = os.path.abspath(path)
+            self._last_dir = os.path.dirname(os.path.abspath(path))
+            self.name_edit.setText(self.pkg.meta.get("name", ""))
+            self.author_edit.setText(self.pkg.meta.get("author", ""))
+            self.anonymous_check.setChecked(self.pkg.meta.get("anonymous", False))
+            if self.pkg.meta.get("author"):
+                self.author_edit.setReadOnly(True)
+                self.anonymous_check.setEnabled(False)
+            else:
+                self.author_edit.setReadOnly(False)
+                self.anonymous_check.setEnabled(True)
+            self.partA_widget.refresh()
+            self.partB_widget.refresh()
+            self.partC_widget.refresh()
+        except Exception as e:
+            FluentMessageDialog(self, "打开失败", str(e), icon=D_ICON_WARN,
+                                buttons=(("知道了", "primary", "ok"),)).exec_()
+
+    def _default_dir(self):
+        # 没打开/保存过任何包时用「文档」；之后一直沿用用户自己选的文件夹
+        if self._last_dir and os.path.isdir(self._last_dir):
+            return self._last_dir
+        docs = os.path.join(os.path.expanduser("~"), "Documents")
+        return docs if os.path.isdir(docs) else os.path.expanduser("~")
+
+    @staticmethod
+    def _safe_filename(text):
+        """把编辑页「名称」转成可当文件名的文本（Windows 非法字符 / 保留设备名 / 长度）。"""
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", (text or "").strip())
+        name = name.strip(" .") or "Untitled"
+        _reserved = {"CON", "PRN", "AUX", "NUL"} | {
+            f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+        if name.split(".")[0].upper() in _reserved:
+            name = "_" + name
+        return name[:100]
 
     def save_package(self):
+        # ❗保存对话框自动填文件名 = 编辑页「名称」+ .solo，目录沿用上次打开/保存的文件夹；
+        #   用户仍可在对话框里改名、换目录，想另存照样另存。
+        suggested = os.path.abspath(os.path.join(
+            self._default_dir(), self._safe_filename(self.name_edit.text()) + ".solo"))
         # ❗保存类型分两条、.solo 在前：第一条决定"用户没写扩展名时自动补的后缀" → 默认存 .solo
-        path, _ = QFileDialog.getSaveFileName(
-            self, "保存题目包", "",
+        path, sel_filter = QFileDialog.getSaveFileName(
+            self, "保存题目包", suggested,
             "SoloTalk 题目包 (*.solo);;ZIP 压缩包 (*.zip)")
         if not path:
             return
+        # 选 ZIP 时原生对话框可能在默认名后面再叠一个 .zip，这里统一收口成单个后缀
+        _low = path.lower()
+        if sel_filter.startswith("ZIP"):
+            if _low.endswith(".solo.zip"):
+                path = path[:-9] + ".zip"
+            elif _low.endswith(".solo"):
+                path = path[:-5] + ".zip"
         self.pkg.meta["name"] = self.name_edit.text() or "Untitled"
         self.pkg.meta["author"] = self.author_edit.text() if not self.anonymous_check.isChecked() else "匿名"
         self.pkg.meta["anonymous"] = self.anonymous_check.isChecked()
@@ -3123,6 +7868,10 @@ class EditorPage(QWidget):
                 zf.writestr('data.json', json.dumps(self.pkg.to_dict(), indent=2))
                 if self.pkg.partA_video_path and os.path.exists(self.pkg.partA_video_path):
                     zf.write(self.pkg.partA_video_path, os.path.basename(self.pkg.partA_video_path))
+                # 情景介绍图片：固定归档名，和 to_dict() 里的 situation_image 对齐
+                _si = self.pkg.partB_situation_image
+                if _si and os.path.exists(_si):
+                    zf.write(_si, _situation_image_arcname(_si))
                 # 收集 Part B/C 引用的音频（Part C 仅“上传音频”模式；Part B 9 处均可选），去重后写入
                 audio_files, seen = [], set()
                 def _add_audio(p):
@@ -3138,32 +7887,61 @@ class EditorPage(QWidget):
                     _add_audio(a.get("q_audio"))
                 for ap in audio_files:
                     zf.write(ap, os.path.basename(ap))
-            QMessageBox.information(self, "成功", f"题目包已保存至 {path}")
+            self._last_dir = os.path.dirname(os.path.abspath(path))
+            FluentMessageDialog(
+                self, "保存成功", f"题目包已保存至：{path}",
+                icon=D_ICON_OK, icon_color="#4CAF50",
+                buttons=(("知道了", "primary", "ok"),)).exec_()
         except Exception as e:
-            QMessageBox.critical(self, "保存失败", str(e))
+            FluentMessageDialog(self, "保存失败", str(e), icon=D_ICON_WARN,
+                                buttons=(("知道了", "primary", "ok"),)).exec_()
 
 class PartAEditor(QWidget):
     def __init__(self, pkg):
         super().__init__()
         self.pkg = pkg
-        layout = QFormLayout()
-        self.video_label = QLabel("未选择视频")
-        btn_video = QPushButton("选择视频")
-        btn_video.clicked.connect(self.upload_video)
-        video_box = QHBoxLayout()
-        video_box.addWidget(self.video_label)
-        video_box.addWidget(btn_video)
-        layout.addRow("视频文件：", video_box)
-        self.hidden_edit = QTextEdit()
-        self.hidden_edit.setPlaceholderText("输入隐藏原文（仅用于考后批改）")
-        layout.addRow("原文文本(隐藏)：", self.hidden_edit)
-        self.setLayout(layout)
+        self.setup_ui()
+
+    def setup_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        body = QWidget()
+        body.setStyleSheet("background:transparent;")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(18, 16, 18, 18)   # 面板内边距（标签下面还有 18px 呼吸）
+        v.setSpacing(14)
+
+        card, cv = _d_card("Part A · 视频与原文", D_ICON_MIC, plain=True)
+        v_row, self.video_label, _v_btn, _v_clear = _ed_audio_row(
+            choose_slot=self.upload_video, clear_slot=self.clear_video,
+            empty_text="未选择视频", choose_text="选择视频")
+        self.video_label.setText(
+            os.path.basename(self.pkg.partA_video_path)
+            if self.pkg.partA_video_path else "未选择视频")
+        cv.addWidget(_ed_form_row("视频文件", v_row))
+        self.hidden_edit = _ed_text_edit("输入 Part A 朗读原文（学生默读时可见）", min_h=140)
+        cv.addWidget(_ed_form_row("原文文本", self.hidden_edit, top=True))
+        # ❗这份文本并不隐藏：练习页「阅读文本」(60秒默读) 与「听录音」两步都会显示给学生，
+        #   同时也是考后批改 levenshtein_wer 的参考文本、历史详情页「Part A 原文」的数据源。
+        cv.addWidget(_d_label("原文会在「阅读文本」和「听录音」两步显示给学生，"
+                              "并作为考后批改的评分依据，请勿留空。",
+                              12, D_MUTED, wrap=True))
+        v.addWidget(card)
+        v.addStretch(1)
+
+        outer.addWidget(_ed_scroll(body))
 
     def upload_video(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择视频", "", "视频文件 (*.mp4 *.avi *.mkv *.mov)")
         if path:
             self.pkg.partA_video_path = path
             self.video_label.setText(os.path.basename(path))
+
+    def clear_video(self):
+        self.pkg.partA_video_path = None
+        self.video_label.setText("未选择视频")
 
     def save_to_pkg(self):
         self.pkg.partA_hidden_text = self.hidden_edit.toPlainText()
@@ -3210,74 +7988,92 @@ class PartBEditor(QWidget):
         return None
 
     def setup_ui(self):
-        scroll = QScrollArea()
-        widget = QWidget()
-        form = QFormLayout()
-        self.situation_edit = QTextEdit()
-        self.situation_edit.setPlaceholderText("情景介绍（学生自读）")
-        form.addRow("情景介绍：", self.situation_edit)
-        self.listen_edit = QTextEdit()
-        self.listen_edit.setPlaceholderText("三问前听力文本（电脑 TTS 朗读，也可上传音频）")
-        form.addRow("听力文本：", self.listen_edit)
-        l_row, self._listening_audio_label, l_btn, l_clear = self._make_audio_row()
-        l_btn.clicked.connect(lambda: self._set_listening_audio(self._choose_audio(self._listening_audio_label)))
-        l_clear.clicked.connect(lambda: self._clear_listening_audio(self._clear_audio(self._listening_audio_label)))
-        form.addRow("听力音频（可选）：", l_row)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
-        self.three_group = QGroupBox("三问设置（每题）")
-        three_layout = QVBoxLayout()
+        body = QWidget()
+        body.setStyleSheet("background:transparent;")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(18, 16, 18, 18)
+        v.setSpacing(14)
+
+        # ── 卡片 1：情景与听力 ──
+        card1, c1 = _d_card("情景与听力", D_ICON_PKG)
+        self.situation_edit = _ed_text_edit("情景介绍（学生自读）", min_h=84)
+        # 右侧配图区：和左边文字框并排，宽 250px；保存进题目包后练习时优先显示图片
+        self.situation_picker = _EdImagePicker()
+        situation_field = QWidget()
+        situation_field.setStyleSheet("background:transparent;")
+        sh = QHBoxLayout(situation_field)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(12)
+        sh.addWidget(self.situation_edit, 1)
+        sh.addWidget(self.situation_picker, 0)
+        c1.addWidget(_ed_form_row("情景介绍", situation_field, top=True))
+        c1.addWidget(_d_label(
+            "可给情景介绍配一张图片：保存进题目包后，练习时优先展示图片；不添加则显示左侧文字。",
+            12, D_MUTED, wrap=True))
+        self.listen_edit = _ed_text_edit("三问前听力文本（电脑 TTS 朗读，也可上传音频）", min_h=84)
+        c1.addWidget(_ed_form_row("听力文本", self.listen_edit, top=True))
+        l_row, self._listening_audio_label, l_btn, l_clear = _ed_audio_row()
+        l_btn.clicked.connect(
+            lambda: self._set_listening_audio(self._choose_audio(self._listening_audio_label)))
+        l_clear.clicked.connect(
+            lambda: self._clear_listening_audio(self._clear_audio(self._listening_audio_label)))
+        c1.addWidget(_ed_form_row("听力音频", l_row))
+        c1.addWidget(_d_label("不上传音频时，听力文本由电脑 TTS 朗读。", 12, D_MUTED, wrap=True))
+        v.addWidget(card1)
+
+        # ── 卡片 2：三问 ──
+        card2, c2 = _d_card("三问设置（学生提问，每题 2 分）", D_ICON_MIC)
         self.three_widgets = []
         self._three_audio = []
         self._three_audio_labels = []
         for i in range(3):
-            g = QGroupBox(f"第{i+1}问")
-            inner = QFormLayout()
-            cn = QLineEdit(); cn.setPlaceholderText("中文提示")
-            en = QLineEdit(); en.setPlaceholderText("英文机答 (TTS)")
-            hid = QLineEdit(); hid.setPlaceholderText("标准答案(隐藏)")
-            inner.addRow("中文提示：", cn)
-            inner.addRow("英文机答：", en)
-            a_row, a_label, a_btn, a_clear = self._make_audio_row()
-            a_btn.clicked.connect(lambda _, i=i, lb=a_label: self._set_three_audio(i, self._choose_audio(lb)))
-            a_clear.clicked.connect(lambda _, i=i, lb=a_label: self._clear_three_audio(i, self._clear_audio(lb)))
-            inner.addRow("机答音频（可选）：", a_row)
-            inner.addRow("标准答案：", hid)
-            g.setLayout(inner)
-            three_layout.addWidget(g)
-            self.three_widgets.append((cn, en, hid))
+            c2.addWidget(_ed_sub_title(f"问题 {i + 1}"))
+            cn = _ed_line_edit(placeholder="中文提示")
+            en = _ed_line_edit(placeholder="英文机答 (TTS)")
+            ans = _EdAnswerList()
+            c2.addWidget(_ed_form_row("中文提示", cn))
+            c2.addWidget(_ed_form_row("英文机答", en))
+            a_row, a_label, a_btn, a_clear = _ed_audio_row()
+            a_btn.clicked.connect(
+                lambda _c=False, i=i, lb=a_label: self._set_three_audio(i, self._choose_audio(lb)))
+            a_clear.clicked.connect(
+                lambda _c=False, i=i, lb=a_label: self._clear_three_audio(i, self._clear_audio(lb)))
+            c2.addWidget(_ed_form_row("机答音频", a_row))
+            c2.addWidget(ans)
+            c2.addWidget(_d_hline())
+            self.three_widgets.append((cn, en, ans))
             self._three_audio.append(None)
             self._three_audio_labels.append(a_label)
-        self.three_group.setLayout(three_layout)
-        form.addRow(self.three_group)
+        v.addWidget(card2)
 
-        self.five_group = QGroupBox("五答设置（每题）")
-        five_layout = QVBoxLayout()
+        # ── 卡片 3：五答 ──
+        card3, c3 = _d_card("五答设置（学生回答，每题 2 分）", D_ICON_MIC)
         self.five_widgets = []
         self._five_audio = []
         self._five_audio_labels = []
         for i in range(5):
-            g = QGroupBox(f"第{i+1}答")
-            inner = QFormLayout()
-            q = QLineEdit(); q.setPlaceholderText("英文问题 (TTS)")
-            hid = QLineEdit(); hid.setPlaceholderText("标准答案(隐藏)")
-            inner.addRow("英文问题：", q)
-            a_row, a_label, a_btn, a_clear = self._make_audio_row()
-            a_btn.clicked.connect(lambda _, i=i, lb=a_label: self._set_five_audio(i, self._choose_audio(lb)))
-            a_clear.clicked.connect(lambda _, i=i, lb=a_label: self._clear_five_audio(i, self._clear_audio(lb)))
-            inner.addRow("问题音频（可选）：", a_row)
-            inner.addRow("标准答案：", hid)
-            g.setLayout(inner)
-            five_layout.addWidget(g)
-            self.five_widgets.append((q, hid))
+            c3.addWidget(_ed_sub_title(f"回答 {i + 1}"))
+            q = _ed_line_edit(placeholder="英文问题 (TTS)")
+            ans = _EdAnswerList()
+            c3.addWidget(_ed_form_row("英文问题", q))
+            a_row, a_label, a_btn, a_clear = _ed_audio_row()
+            a_btn.clicked.connect(
+                lambda _c=False, i=i, lb=a_label: self._set_five_audio(i, self._choose_audio(lb)))
+            a_clear.clicked.connect(
+                lambda _c=False, i=i, lb=a_label: self._clear_five_audio(i, self._clear_audio(lb)))
+            c3.addWidget(_ed_form_row("问题音频", a_row))
+            c3.addWidget(ans)
+            c3.addWidget(_d_hline())
+            self.five_widgets.append((q, ans))
             self._five_audio.append(None)
             self._five_audio_labels.append(a_label)
-        self.five_group.setLayout(five_layout)
-        form.addRow(self.five_group)
-        widget.setLayout(form)
-        scroll.setWidget(widget)
-        main_layout = QVBoxLayout()
-        main_layout.addWidget(scroll)
-        self.setLayout(main_layout)
+        v.addWidget(card3)
+
+        v.addStretch(1)
+        outer.addWidget(_ed_scroll(body))
 
     # ---- 音频存取（绝对路径保存在内存，序列化时转 basename）----
     def _set_listening_audio(self, path):
@@ -3298,45 +8094,61 @@ class PartBEditor(QWidget):
     def _clear_five_audio(self, i, _):
         self._five_audio[i] = None
 
+    @staticmethod
+    def _refs_field(ans):
+        """多条标准答案落盘：hidden_answer 仍写第 1 条（兼容旧版），
+        超过 1 条时额外写 hidden_answers 列表；空行不保存。"""
+        refs = [s for s in ans.values() if s]
+        d = {"hidden_answer": refs[0] if refs else ""}
+        if len(refs) > 1:
+            d["hidden_answers"] = refs
+        return d
+
     def save_to_pkg(self):
         self.pkg.partB_situation = self.situation_edit.toPlainText()
+        self.pkg.partB_situation_image = self.situation_picker.path()
         self.pkg.partB_listening_text = self.listen_edit.toPlainText()
         self.pkg.partB_listening_audio = self._listening_audio_path
         self.pkg.partB_three_questions = []
-        for i, (cn, en, hid) in enumerate(self.three_widgets):
+        for i, (cn, en, ans) in enumerate(self.three_widgets):
             self.pkg.partB_three_questions.append({
-                "cn_prompt": cn.text(), "en_answer": en.text(), "hidden_answer": hid.text(),
+                **self._refs_field(ans),
+                "cn_prompt": cn.text(), "en_answer": en.text(),
                 "en_audio": self._three_audio[i]
             })
         self.pkg.partB_five_answers = []
-        for i, (q, hid) in enumerate(self.five_widgets):
+        for i, (q, ans) in enumerate(self.five_widgets):
             self.pkg.partB_five_answers.append({
-                "en_question": q.text(), "hidden_answer": hid.text(),
+                **self._refs_field(ans),
+                "en_question": q.text(),
                 "q_audio": self._five_audio[i]
             })
 
     def refresh(self):
         self.situation_edit.setPlainText(self.pkg.partB_situation)
+        self.situation_picker.set_path(self.pkg.partB_situation_image)
         self.listen_edit.setPlainText(self.pkg.partB_listening_text)
         self._listening_audio_path = self.pkg.partB_listening_audio
         self._listening_audio_label.setText(os.path.basename(self.pkg.partB_listening_audio)
                                             if self.pkg.partB_listening_audio else "未选择音频")
-        for i, (cn, en, hid) in enumerate(self.three_widgets):
+        for i, (cn, en, ans) in enumerate(self.three_widgets):
             if i < len(self.pkg.partB_three_questions):
                 q = self.pkg.partB_three_questions[i]
-                cn.setText(q.get("cn_prompt","")); en.setText(q.get("en_answer","")); hid.setText(q.get("hidden_answer",""))
+                cn.setText(q.get("cn_prompt", "")); en.setText(q.get("en_answer", ""))
+                ans.set_values(_answer_refs(q))
                 self._three_audio[i] = q.get("en_audio")
             else:
-                cn.setText(""); en.setText(""); hid.setText("")
+                cn.setText(""); en.setText(""); ans.set_values([])
                 self._three_audio[i] = None
             self._three_audio_labels[i].setText(os.path.basename(self._three_audio[i]) if self._three_audio[i] else "未选择音频")
-        for i, (q, hid) in enumerate(self.five_widgets):
+        for i, (q, ans) in enumerate(self.five_widgets):
             if i < len(self.pkg.partB_five_answers):
                 a = self.pkg.partB_five_answers[i]
-                q.setText(a.get("en_question","")); hid.setText(a.get("hidden_answer",""))
+                q.setText(a.get("en_question", ""))
+                ans.set_values(_answer_refs(a))
                 self._five_audio[i] = a.get("q_audio")
             else:
-                q.setText(""); hid.setText("")
+                q.setText(""); ans.set_values([])
                 self._five_audio[i] = None
             self._five_audio_labels[i].setText(os.path.basename(self._five_audio[i]) if self._five_audio[i] else "未选择音频")
 
@@ -3344,47 +8156,60 @@ class PartCEditor(QWidget):
     def __init__(self, pkg):
         super().__init__()
         self.pkg = pkg
-        layout = QFormLayout()
-        self.summary_edit = QTextEdit()
-        self.summary_edit.setPlaceholderText("故事梗概")
-        self.keywords_edit = QLineEdit()
-        self.keywords_edit.setPlaceholderText("关键词提示（逗号分隔）")
-        layout.addRow("故事梗概：", self.summary_edit)
-        layout.addRow("关键词：", self.keywords_edit)
+        self.setup_ui()
 
-        self.source_combo = QComboBox()
-        self.source_combo.addItems(["电脑 TTS 朗读", "上传音频文件"])
-        self.source_combo.currentIndexChanged.connect(self.toggle_source)
-        layout.addRow("故事音频来源：", self.source_combo)
+    def setup_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
-        self.tts_edit = QTextEdit()
-        self.tts_label = QLabel("故事全文：")
-        self.tts_edit.setPlaceholderText("输入故事全文，电脑 TTS 朗读")
-        layout.addRow(self.tts_label, self.tts_edit)
+        body = QWidget()
+        body.setStyleSheet("background:transparent;")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(18, 16, 18, 18)
+        v.setSpacing(14)
 
-        self.audio_label = QLabel("未选择音频")
-        self.audio_btn = QPushButton("选择音频")
-        self.audio_btn.clicked.connect(self.upload_audio)
-        audio_box = QHBoxLayout()
-        audio_box.addWidget(self.audio_label)
-        audio_box.addWidget(self.audio_btn)
-        layout.addRow("音频文件：", audio_box)
+        card, cv = _d_card("Part C · 故事复述", D_ICON_DOC, plain=True)
+        self.summary_edit = _ed_text_edit("故事梗概（学生可见的提示）", min_h=90)
+        cv.addWidget(_ed_form_row("故事梗概", self.summary_edit, top=True))
+        self.keywords_edit = _ed_line_edit(placeholder="关键词提示（逗号分隔）")
+        cv.addWidget(_ed_form_row("关键词", self.keywords_edit))
 
-        self.key_points_edit = QTextEdit()
-        self.key_points_edit.setPlaceholderText("答案要点（隐藏，用于批改）")
-        layout.addRow("答案要点：", self.key_points_edit)
-        self.setLayout(layout)
+        # 音频来源：FluentSelect（白底圆角 + 干净菜单，比原生 QComboBox 观感统一）
+        self.source_sel = FluentSelect(min_width=180, height=34)
+        self.source_sel.addItem("电脑 TTS 朗读", "tts")
+        self.source_sel.addItem("上传音频文件", "audio")
+        # 默认跟 pkg 走（新建包 = audio，见 SoloPackage.__init__）；refresh() 也会再同步一次
+        self.source_sel.setCurrentIndex(
+            1 if self.pkg.partC_source_type == "audio" else 0)
+        self.source_sel.changed.connect(lambda _d=None: self.toggle_source())
+        cv.addWidget(_ed_form_row("音频来源", self.source_sel))
+
+        self.tts_edit = _ed_text_edit(min_h=150)
+        self.tts_label = _d_label("故事全文", 13, D_SUB, wrap=False)
+        cv.addWidget(_ed_form_row("故事全文", self.tts_edit, top=True))
+
+        a_row, self.audio_label, a_btn, _ = _ed_audio_row(with_clear=False)
+        a_btn.clicked.connect(self.upload_audio)
+        # ❗隐藏时要整行一起藏（含左侧「音频文件」标签）：只藏右侧控件会在
+        #   「电脑 TTS 朗读」模式下剩一个孤零零的标签挂在故事全文下面。
+        self.audio_row = _ed_form_row("音频文件", a_row)
+        cv.addWidget(self.audio_row)
+
+        self.key_points_edit = _ed_text_edit("答案要点（隐藏，用于批改）", min_h=110)
+        cv.addWidget(_ed_form_row("答案要点", self.key_points_edit, top=True))
+        v.addWidget(card)
+        v.addStretch(1)
+
+        outer.addWidget(_ed_scroll(body))
+        self.toggle_source()
 
     def toggle_source(self):
-        is_tts = self.source_combo.currentIndex() == 0
-        self.audio_label.setVisible(not is_tts)
-        self.audio_btn.setVisible(not is_tts)
+        is_tts = self.source_sel.currentData() == "tts"
+        self.audio_row.setVisible(not is_tts)
         # TTS 模式：故事全文必填；上传音频模式：故事全文选填（仅参考）
         if is_tts:
-            self.tts_label.setText("故事全文：")
             self.tts_edit.setPlaceholderText("输入故事全文，电脑 TTS 朗读")
         else:
-            self.tts_label.setText("故事全文（选填）：")
             self.tts_edit.setPlaceholderText("故事全文（选填，仅作参考，不用于播放）")
 
     def upload_audio(self):
@@ -3396,41 +8221,595 @@ class PartCEditor(QWidget):
     def save_to_pkg(self):
         self.pkg.partC_summary = self.summary_edit.toPlainText()
         self.pkg.partC_keywords = self.keywords_edit.text()
-        self.pkg.partC_source_type = "tts" if self.source_combo.currentIndex() == 0 else "audio"
+        self.pkg.partC_source_type = "tts" if self.source_sel.currentData() == "tts" else "audio"
         self.pkg.partC_tts_text = self.tts_edit.toPlainText()
         self.pkg.partC_key_points = self.key_points_edit.toPlainText()
 
     def refresh(self):
         self.summary_edit.setPlainText(self.pkg.partC_summary)
         self.keywords_edit.setText(self.pkg.partC_keywords)
-        if self.pkg.partC_source_type == "audio":
-            self.source_combo.setCurrentIndex(1)
-            if self.pkg.partC_audio_path:
-                self.audio_label.setText(os.path.basename(self.pkg.partC_audio_path))
+        # ⚠️ 本项目的 FluentSelect 没有 setCurrentData，只能按 index 设（0=TTS / 1=音频）
+        self.source_sel.setCurrentIndex(
+            1 if self.pkg.partC_source_type == "audio" else 0)
+        if self.pkg.partC_audio_path:
+            self.audio_label.setText(os.path.basename(self.pkg.partC_audio_path))
         else:
-            self.source_combo.setCurrentIndex(0)
+            self.audio_label.setText("未选择音频")
         self.tts_edit.setPlainText(self.pkg.partC_tts_text)
         self.key_points_edit.setPlainText(self.pkg.partC_key_points)
         self.toggle_source()
 
+# =============================================================================
+# mpv 播放后端（2026-10-11 起；已彻底移除 python-vlc，不再加载 libvlc.dll）
+# =============================================================================
+# 【为什么换】
+#   VLC 用 set_hwnd 嵌入 Qt 时，vout 线程会对 GUI 线程做**同步 SendMessage**；
+#   而 GUI 线程可能正堵在 stop() 里等 vout 收尾 → 互锁 → 窗口「未响应」（1080p 必现）。
+#   mpv(libmpv) 的 API 全部异步 + 线程安全，实例常驻复用（不像 VLC 每次播放重建 vout），
+#   实测：loadfile 0.1~0.3ms、stop 0.1ms、实例创建 ~10ms、terminate ~5~50ms，
+#   且「播完→立刻切页」主线程耗时 0.69ms（VLC 此处会卡死）。
+#
+# 【怎么接】
+#   播放层对外仍是"类 VLC 的播放器对象"（历史沿用的方法名：set_media / play / stop /
+#   set_hwnd / audio_set_volume / set_pause / get_state / event_manager().event_attach），
+#   底层全部换成 mpv：
+#       _MpvInstance   （原 vlc.Instance）
+#       _MpvMedia      （原 vlc.Media，支持 add_option / parse_with_options / get_duration）
+#       _MpvPlayer     （原 vlc.MediaPlayer，内部只发 mpv 的异步命令）
+#   对外方法名保留是为了让上层调用点（起播/停止/音量/事件）不用大改；
+#   常量枚举改用下面的 MPVC，彻底不再 import python-vlc。
+#
+# 【实测踩过的坑（务必保留这些处理）】
+#   1. libmpv-2.dll 必须在 `import mpv` **之前**能被找到：mpv.py 在导入时就用
+#      ctypes.util.find_library 找 dll（找不到直接抛 OSError）→ 先 add_dll_directory + 改 PATH。
+#   2. 目录**不能**叫 mpv（会遮蔽 `import mpv` 模块）→ 用 mpv_dll。
+#   3. 播完检测：用 `keep_open=always` + observe_property('eof-reached')。
+#      （keep_open=no 时自然播完会发 `end-file` reason=EOF，但每次 loadfile 都会
+#        销毁重建视频子窗口，高频切换下会偶发原生崩溃；stop/换文件只发 reason=2(ABORTED)，
+#        绝不能被当成"播完"。）
+#   4. 退出收尾：`terminate()` 后必须把引用置 None；保留引用会让进程卡住不退出。
+#      （循环属性 loop-file 一律不要用，实测会卡住/段错误。）
+#   5. mpv 会自己在我们给的 HWND 里建一个 class='mpv' 的子窗口（与 VLC 同构），
+#      尺寸自动跟随父窗口缩放，无需手工同步。
+mpv = None
+MPV_AVAILABLE = False
+_MPV_DLL_DIR = None
+
+
+class MPVC:
+    """mpv 后端使用的常量枚举（取代原 vlc.State / vlc.EventType / vlc.MediaParseFlag）。
+
+    值本身无意义，只用于身份比较与事件分类，见 _MpvPlayer.get_state() /
+    _MpvEventManager.event_attach()。
+    """
+    # 播放器状态
+    PLAYING = "playing"
+    PAUSED = "paused"
+    STOPPED = "stopped"
+    # 事件类型（注册回调时用）
+    EVT_PLAYING = "evt-playing"
+    EVT_ENDED = "evt-ended"
+    # 媒体解析标志（_MpvMedia.parse_with_options 不使用，占位兼容）
+    PARSE_LOCAL = 0
+
+
+def _init_mpv_backend():
+    """定位 libmpv-2.dll 并导入 python-mpv（顺序不能颠倒）。"""
+    global mpv, MPV_AVAILABLE, _MPV_DLL_DIR, _MPV_LOAD_ERROR
+    _MPV_LOAD_ERROR = None
+    MPV_AVAILABLE = False       # 刷新时先复位，别沿用上一次探测成功的结果
+    # 候选目录含「模型存放根目录」（可被用户在「模型检查」里改），见 _mpv_search_dirs()
+    # ❗走 _find_mpv_dll() 而不是自己遍历：那份会顺手跳过「CPU 跑不了的 v2/v3 dll」
+    dll, _MPV_DLL_DIR = _find_mpv_dll()
+    if not dll:
+        _MPV_DLL_DIR = None
+        _MPV_LOAD_ERROR = {
+            "kind": "missing", "code": None, "title": "未找到 libmpv-2.dll",
+            "hint": "已搜索 mpv_dll / mpv 子目录，没有找到可用的 libmpv-2.dll。",
+            "advice": "到「更多 → 模型检查」重新下载 mpv 组件。",
+            "dll": "", "text": "",
+        }
+        print("[MPV] 未找到 libmpv-2.dll（已搜索 mpv_dll/ 与 mpv/ 子目录）→ 播放后端不可用")
+        return
+    # ❗必须在 import mpv 之前把 Vulkan loader 放到 dll 同目录：python-mpv 用
+    #   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR，只搜 exe 目录 / System32 / dll 同目录。
+    _ensure_vulkan_loader(_MPV_DLL_DIR)
+    if sys.platform == "win32":
+        try:
+            os.add_dll_directory(_MPV_DLL_DIR)
+        except Exception:
+            pass
+        os.environ["PATH"] = _MPV_DLL_DIR + os.pathsep + os.environ.get("PATH", "")
+    try:
+        import mpv as _mpv_mod
+        mpv = _mpv_mod
+        MPV_AVAILABLE = True
+        # ⚠️ 抑制 python-mpv 的 __del__（它会调 mpv_terminate_destroy）。
+        #    实测：在进程退出阶段（解释器/Qt 收尾时）调用 terminate 会偶发原生崩溃
+        #    0xC0000005；而不 terminate、让实例随进程一起消失则干净退出。
+        #    SoloTalk 里 mpv 实例是**整程序一个**（练习页只创建一次），不存在反复创建，
+        #    因此这个"泄漏"是有意为之、只影响退出那一瞬。
+        try:
+            _mpv_mod.MPV.__del__ = lambda self: None
+        except Exception:
+            pass
+        print(f"[MPV] libmpv 就绪: {_MPV_DLL_DIR}")
+    except Exception as _e:
+        # ❗旧文案「找不到 libmpv」是误导：日志能写到这里就说明**文件找到了**，
+        #   是 Windows 加载环节失败。python-mpv 把 ctypes.CDLL 的原始 OSError 挂在
+        #   __cause__ 上，winerror 才是定位依据（126 缺依赖 / 127 缺接口 / 5 被拦截）。
+        _code = _mpv_winerror(_e)
+        _title, _hint, _advice = _MPV_WINERR.get(
+            _code,
+            ("未知原因", "libmpv-2.dll 存在但 Windows 拒绝加载，具体异常见诊断日志。",
+             "到「更多 → 模型检查」重新下载一次 mpv 组件，并把诊断日志发给开发者。"))
+        _MPV_LOAD_ERROR = {
+            "kind": "load", "code": _code, "title": _title,
+            "hint": _hint, "advice": _advice, "dll": dll, "text": str(_e),
+        }
+        print(f"[MPV] python-mpv 导入失败 → 播放后端不可用：{_e}")
+        print(f"[MPV] Windows 错误码 = {_code}（{_title}）  dll = {dll}")
+        print(f"[MPV] 原因：{_hint}")
+        print(f"[MPV] 建议：{_advice}")
+        print(f"[MPV] 底层异常：{getattr(_e, '__cause__', None) or _e}")
+        _vk = os.path.join(_MPV_DLL_DIR or "", _VULKAN_LOADER_NAME)
+        print(f"[MPV] 依赖检查：{_VULKAN_LOADER_NAME} "
+              f"{'已就位' if os.path.isfile(_vk) else '缺失 → 需随包补件或安装显卡驱动'}"
+              f"（{_vk}）")
+        if not _cpu_supports_avx2():
+            print("[MPV] 补充：本机 CPU 不支持 AVX2；若另见 0xC000001D 进程崩溃，"
+                  "才是 CPU 指令集问题，请确认只使用通用版 mpv-dev-x86_64-*.7z")
+
+
+# 最慢的一段（libmpv-2.dll 加载，机械盘上约 3s）：先把状态刷出来再加载
+_boot_tick("正在加载播放组件…")
+_init_mpv_backend()
+
+
+class _MpvMedia:
+    """模拟 vlc.Media 的最小接口（SoloTalk 只用到这三个方法）。"""
+
+    def __init__(self, path_or_mrl):
+        self.path = path_or_mrl
+        self.duration_ms = -1
+        self._parsed = False
+
+    def add_option(self, opt):
+        # ":avcodec-hw=none" —— mpv 侧已全局 hwdec=no，无需要处理（硬解同样是卡顿诱因）
+        return 0
+
+    def parse_with_options(self, flags=0, timeout_ms=5000):
+        # 只发一条异步 loadfile（不阻塞、不建线程，见下方探测小节的说明）；
+        # 时长由 _check_video_duration 每 200ms 轮询 get_duration() 时顺手读出。
+        self._parsed = True
+        _mpv_probe_duration_async(self.path, self)
+        return 0
+
+    def get_duration(self):
+        if self.duration_ms <= 0 and self._parsed:
+            _mpv_probe_read(self)
+        return self.duration_ms
+
+
+# ---------- 时长探测（独立无窗口实例，专门用于拿视频时长） ----------
+# ⚠️ 这里**不用线程、不做阻塞等待**：
+#   实测「后台线程里 loadfile + wait_for_property」在探测第二份文件时会崩（0xC0000005）。
+#   改成：请求时只发一条**异步** loadfile；随后由调用方（app 的 200ms 轮询）调
+#   get_duration() 时顺手读一次 mpv 的 duration 属性（mpv_get_property，极快）。
+_mpv_probe_lk = threading.Lock()
+_mpv_probe_player = None
+_mpv_probe_path = None
+
+
+def _mpv_probe_get_player():
+    global _mpv_probe_player
+    with _mpv_probe_lk:
+        if _mpv_probe_player is None and MPV_AVAILABLE:
+            try:
+                _mpv_probe_player = mpv.MPV(
+                    vo="null", ao="null", idle=True, config=False,
+                    input_default_bindings=False, input_vo_keyboard=False,
+                    audio_display="no", terminal="no", really_quiet="yes",
+                )
+                print("[MPV] 时长探测实例已就绪（无窗口/无声音）")
+            except Exception as e:
+                print(f"[MPV] 探测实例创建失败: {e}")
+                _mpv_probe_player = None
+        return _mpv_probe_player
+
+
+def _mpv_probe_duration_async(path, media):
+    """请求探测：只发一条异步 loadfile，不阻塞、不建线程。"""
+    global _mpv_probe_path
+    if not MPV_AVAILABLE:
+        return
+    p = _mpv_probe_get_player()
+    if p is None:
+        return
+    _mpv_probe_path = path
+    try:
+        with _mpv_probe_lk:
+            p.command_async("loadfile", path, "replace")
+    except Exception:
+        pass
+
+
+def _mpv_probe_read(media):
+    """（主线程）顺手读一次探测实例的 duration 属性；拿到就缓存到 media 上。"""
+    if not MPV_AVAILABLE:
+        return
+    p = _mpv_probe_player
+    if p is None or _mpv_probe_path != getattr(media, "path", None):
+        return
+    try:
+        with _mpv_probe_lk:
+            # 必须确认 mpv 真的已经切到这份文件，否则会读到**上一份**的时长
+            try:
+                if p.path != media.path:
+                    return
+            except Exception:
+                return
+            dur = p.duration
+        if dur and float(dur) > 0:
+            media.duration_ms = int(float(dur) * 1000)
+    except Exception:
+        pass
+
+
+class _MpvEventManager:
+    """事件注册（对应原 vlc.EventManager，SoloTalk 只用到 event_attach）。"""
+
+    def __init__(self, player):
+        self._player = player
+
+    def event_attach(self, evt_type, cb, *args, **kwargs):
+        try:
+            if evt_type == MPVC.EVT_ENDED:
+                self._player.on_ended = cb
+            else:
+                self._player.on_playing = cb
+        except Exception:
+            self._player.on_playing = cb
+        return True
+
+
+class _MpvPlayer:
+    """模拟 vlc.MediaPlayer 的最小接口。
+
+    ⚠️ 所有方法都只做非阻塞操作：libmpv 的 command / loadfile / property 都异步且
+    线程安全，所以**任何线程**调用都不会像 VLC 那样持播放器锁去等 vout。
+    """
+
+    def __init__(self, inst):
+        self._inst = inst
+        self._mpv = None
+        self._media = None
+        self._wid = inst.video_hwnd
+        self._applied_wid = None
+        self._volume = 100
+        self._paused = False
+        self._state = "stopped"
+        self._ended_fired = True
+        self.on_playing = None
+        self.on_ended = None
+        self._evt = _MpvEventManager(self)
+        # ⚠️ 所有对 libmpv 句柄的调用都必须串行（可重入锁）。
+        #    实测：把「停 + 切媒体」在同一个事件循环回合里连发 12 次（约 24 个后台线程
+        #    同时打同一个句柄）会触发**原生段错误 0xC0000005**；加锁串行后即消失。
+        #    正常点击不会这么密集，但用户狂点「跳过/上一步」时线程会堆叠，所以必须加。
+        self._lk = threading.RLock()
+
+    # ---------------- 内部 ----------------
+    def event_manager(self):
+        return self._evt
+
+    def prewarm(self):
+        """提前把 mpv 实例建好（主线程调用，避免首次播放时在后台线程里建窗口）。"""
+        return self._ensure()
+
+    def _ensure(self):
+        with self._lk:
+            if self._mpv is not None or not MPV_AVAILABLE:
+                return self._mpv
+            _vo = os.environ.get("SOLOTALK_MPV_VO", "gpu")
+            opts = dict(
+                vo=_vo,                   # D3D11 输出（Windows 默认走 gpu→d3d11）
+                hwdec="no",               # 禁硬解：对齐 VLC 铁律，硬解是嵌入窗口卡死诱因
+                # ⚠️ keep_open=always：文件播完**不关闭**，视频窗口只在首次播放时建一次。
+                #    实测 keep_open=no 时每次 loadfile 都会销毁/重建视频子窗口，
+                #    高频切换（狂点跳过）下会偶发原生崩溃 0xC0000005；
+                #    代价是播完不发 end-file 事件 → 播完改用 observe_property('eof-reached') 判定。
+                keep_open="always",
+                idle=True,                # 实例常驻复用（"秒切"的关键）
+                config=False,             # 不读用户 mpv.conf，行为确定
+                input_default_bindings=False,   # 不接管鼠标/键盘
+                input_vo_keyboard=False,
+                osc=False,                # 不画进度条控件（避免它接管鼠标）
+                cursor_autohide="no",
+                osd_level=0,
+                volume=int(self._volume),
+                terminal="no",
+                really_quiet="yes",
+                # force_window=yes：即使播纯音频也让**视频输出窗口常驻**。
+                # ⚠️ 2026-10-17 起默认改为 yes：实测"音频→视频"切换时 mpv 会销毁再重建
+                #    视频输出窗口，重建期间会停在 pause 状态（真机表现为 Part A 录音时视频定格），
+                #    且这套销毁/重建还是高频切换下原生崩溃的诱因之一。
+                #    需要旧行为可设环境变量 SOLOTALK_MPV_FORCEWIN=no 关掉。
+                force_window="no" if os.environ.get("SOLOTALK_MPV_FORCEWIN", "").lower()
+                in ("0", "no", "false", "off") else "yes",
+            )
+            if self._wid and _vo != "null":
+                # 必须给嵌入句柄：不给的话 mpv 播视频会自己开一个**独立顶层窗口**
+                opts["wid"] = int(self._wid)
+            t0 = time.time()
+            self._mpv = mpv.MPV(**opts)
+            # 非 16:9 素材仍会 letterbox：把 mpv 的填充色也改成浅色，双保险
+            # 保证任何留白都不是黑框。老版本 libmpv 可能没有该选项，静默跳过，
+            # 绝不能因为纯视觉设置影响播放器启动。
+            try:
+                self._mpv["background-color"] = "#FBFDFF"
+            except Exception:
+                pass
+            self._applied_wid = self._wid
+            self._mpv.event_callback("file-loaded")(self._on_file_loaded)
+            self._mpv.event_callback("end-file")(self._on_end_file)
+            self._mpv.observe_property("eof-reached", self._on_eof_reached)
+            print(f"[MPV] 实例就绪 {1000 * (time.time() - t0):.0f}ms wid={self._wid}")
+            return self._mpv
+
+    # ---------------- mpv 事件（跑在 python-mpv 事件线程） ----------------
+    # ⚠️ 这里绝对不能碰 Qt 对象，只能触发已被转成 pyqtSignal 的回调（与 VLC 回调同一条铁律）
+    def _on_file_loaded(self, event):
+        self._ended_fired = False
+        self._state = "playing"
+        cb = self.on_playing
+        if cb:
+            try:
+                cb(None)
+            except Exception:
+                pass
+
+    def _on_end_file(self, event):
+        try:
+            reason = getattr(event.data, "reason", -1)
+        except Exception:
+            reason = -1
+        self._state = "stopped"
+        if reason != 0:
+            # 0 = EOF（自然播完）；2 = ABORTED（stop / 换文件）→ 绝不能当成"播完"
+            return
+        self._fire_ended()
+
+    def _on_eof_reached(self, name, value):
+        """（python-mpv 事件线程）keep_open=always 时靠这个判定"播完"。
+
+        实测：keep_open=always 下自然播完**不发** end-file 事件，但 eof-reached 会翻成 True；
+        而 stop / 换文件只会把它变回 None/False，不会误触发。
+        """
+        if not value:
+            return
+        self._state = "stopped"
+        self._fire_ended()
+
+    def _fire_ended(self):
+        if self._ended_fired:
+            return
+        self._ended_fired = True
+        cb = self.on_ended
+        if cb:
+            try:
+                cb(None)
+            except Exception:
+                pass
+
+    # ---------------- vlc.MediaPlayer 接口 ----------------
+    def set_hwnd(self, hwnd):
+        """指定视频嵌入窗口（可随时改）。只在句柄真的变了时才写 wid 属性。"""
+        try:
+            hwnd = int(hwnd) if hwnd else 0
+        except Exception:
+            hwnd = 0
+        self._wid = hwnd or None
+        with self._lk:
+            if self._mpv is not None and self._wid and self._wid != self._applied_wid:
+                try:
+                    self._mpv.wid = int(self._wid)
+                    self._applied_wid = self._wid
+                except Exception:
+                    pass
+        return 0
+
+    def set_media(self, media):
+        self._media = media
+        return 0
+
+    def play(self):
+        with self._lk:
+            p = self._ensure()
+            if p is None:
+                return -1
+            path = getattr(self._media, "path", None) if self._media else None
+            if not path:
+                return -1
+            try:
+                # ⚠️ 必须显式解除暂停（这是 2026-10-17 的真机 bug）：
+                #    keep_open=always 下文件播完 mpv 会**自动 pause=yes**（停在最后一帧），
+                #    而 loadfile **不会**把这个 pause 清掉 → 新文件"加载成功但卡在暂停"，
+                #    表现为没画面/没声音。实测：Part A 录音时视频定格 + Part B/C 全程无声，
+                #    日志回读 pause=True、t=0.0。
+                #    用 command_async("set") 而不是 p.pause=False：走同一条命令队列，
+                #    保证排在 loadfile **之后**执行。
+                p.command_async("loadfile", path, "replace")
+                p.command_async("set", "pause", "no")
+                self._state = "playing"
+            except Exception as e:
+                print(f"[MPV] loadfile 失败: {e}")
+                return -1
+            return 0
+
+    def stop(self):
+        with self._lk:
+            p = self._mpv
+            if p is None:
+                return 0
+            try:
+                p.command_async("stop")     # 异步：不等回复，主线程零等待
+            except Exception:
+                pass
+            self._state = "stopped"
+            return 0
+
+    def set_pause(self, v):
+        self._paused = bool(v)
+        with self._lk:
+            if self._mpv is not None:
+                try:
+                    self._mpv.pause = bool(v)
+                except Exception:
+                    pass
+        return 0
+
+    def audio_set_volume(self, v):
+        try:
+            self._volume = int(v)
+        except Exception:
+            self._volume = 100
+        with self._lk:
+            if self._mpv is not None:
+                try:
+                    self._mpv.volume = self._volume
+                except Exception:
+                    pass
+        return 0
+
+    def get_state(self):
+        try:
+            if self._state == "playing":
+                return MPVC.PAUSED if self._paused else MPVC.PLAYING
+            return MPVC.STOPPED
+        except Exception:
+            return MPVC.STOPPED
+
+    def release(self):
+        """退出时收尾：停播 + 断开引用。
+
+        ⚠️ **故意不调 terminate()**：实测在进程退出阶段调 terminate 会偶发原生崩溃
+        （0xC0000005），而"让它随进程一起消失"（配合上面抑制 __del__）退出干净。
+        """
+        with self._lk:
+            p, self._mpv = self._mpv, None
+            if p is None:
+                return
+            try:
+                p.command_async("stop")
+            except Exception:
+                pass
+
+
+class _MpvInstance:
+    """模拟 vlc.Instance 的最小接口。"""
+
+    def __init__(self, *args, **kwargs):
+        self.video_hwnd = None
+        self._player = None
+
+    def media_new(self, path_or_mrl):
+        return _MpvMedia(path_or_mrl)
+
+    def media_player_new(self):
+        self._player = _MpvPlayer(self)
+        return self._player
+
+
+def _shutdown_mpv():
+    """退出收尾：断开会话探测实例（同样不 terminate，理由见 _MpvPlayer.release）。"""
+    global _mpv_probe_player
+    try:
+        _mpv_probe_player = None
+    except Exception:
+        pass
+
+
+class _CountdownBar(QWidget):
+    """ClassIsland 风细倒计时条（自绘）：**剩余部分贴左端，随时间右端向左退**。
+
+    ❗方向定义（用户 2026-11-20 23:53 再次确认）：
+      红色填充从左边起、宽度 = 剩余比例，时间流逝时**右端向左缩**，
+      即轨道右侧的浅粉空段越来越长 —— 这才是「从右往左减小」。
+
+    ❗不能用 QProgressBar + QSS：一旦给 chunk 写了自定义样式，
+      setInvertedAppearance() 就不再生效（实测条方向不受控）。
+      自绘才能保证方向，也方便做平滑和入场动画。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._frac = 1.0            # 1.0 = 满（刚开始录音），0.0 = 空
+        self.setFixedHeight(6)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 入场动画：0 → 当前比例，视觉上从左侧铺开成满条
+        self._intro = QPropertyAnimation(self, b"frac", self)
+        self._intro.setDuration(320)
+        self._intro.setEasingCurve(QEasingCurve.OutCubic)
+
+    def _get_frac(self):
+        return self._frac
+
+    def _set_frac(self, value):
+        self._frac = max(0.0, min(1.0, float(value)))
+        self.update()
+
+    frac = pyqtProperty(float, _get_frac, _set_frac)
+
+    def play_intro(self, to_frac=1.0):
+        """从 0 长到 to_frac（铺满整条），之后交给实时刷新往左缩。"""
+        self._intro.stop()
+        self._intro.setStartValue(0.0)
+        self._intro.setEndValue(max(0.0, min(1.0, float(to_frac))))
+        self._intro.start()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = self.rect()
+        radius = r.height() / 2.0
+        # 轨道
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#F7DCDC"))
+        p.drawRoundedRect(r, radius, radius)
+        # 剩余部分：始终贴左端，宽度 = frac × 全宽；frac 变小 → 右端往左退
+        w = int(round(r.width() * self._frac))
+        if w > 0:
+            chunk = QRect(r.left(), r.top(), w, r.height())
+            p.setBrush(QColor("#E5524A"))
+            p.drawRoundedRect(chunk, radius, radius)
+        p.end()
+
+
 # ------------------ 练习 / 模考 模式 ------------------
-# 练习模式：可跳过 / 上一步，开头试音也能跳过
-# 模考模式：跳过 / 上一步 均禁用，试音也不能跳过
+# 练习模式：可跳过 / 上一步，免试音（2026-11-07 起，麦克风测试移到首页右上角）
+# 模考模式：跳过 / 上一步 均禁用，试音也不能跳过（唯一保留开场试音的模式）
 class PracticePage(QWidget):
     signal_update_display = pyqtSignal(str, str)
     signal_tts_ready = pyqtSignal()
     signal_tts_next = pyqtSignal()
     signal_tts_file_ready = pyqtSignal(str)   # edge-tts 生成的音频文件就绪（主线程播放）
     signal_finished = pyqtSignal()
-    # VLC 的事件回调运行在 VLC 自己的线程里，**绝不能**在那里直接碰 Qt 对象
+    # mpv（python-mpv）的事件回调运行在它自己的事件线程里，**绝不能**在那里直接碰 Qt 对象
     # （QTimer / QWidget 都只能在主线程用）。用信号转发回主线程再处理。
-    signal_vlc_playing = pyqtSignal()
-    signal_vlc_ended = pyqtSignal()
+    signal_player_playing = pyqtSignal()
+    signal_player_ended = pyqtSignal()
 
     # ---- 模式与专项训练 ----
     # special（专项训练）：与 practice 一样可用跳过/上一步，但【免试音】、只跑选定篇目，
     # 进度/历史与 练习/模考 完全隔离（进度文件名含篇目键，历史记录带 mode+parts）。
     _MODE_TEXT = {"practice": "练习", "exam": "模考", "special": "专项训练"}
+    # 模式色与历史页徽标 / 首页磁贴 / 模式选择弹窗共用一套：练习蓝、模考琥珀、专项紫
+    _MODE_CHIP = {
+        "practice": ("练习",     "#F2F8FD", "#DCE9F3", "#283593"),
+        "exam":     ("模考",     "#FFF7E8", "#F0E3B8", "#8A6D1F"),
+        "special":  ("专项训练", "#F6F0FB", "#E6D3F0", "#7B1FA2"),
+    }
     _PART_ORDER = ("partA", "partB", "partC")
     _PART_LETTER = {"partA": "A", "partB": "B", "partC": "C"}
 
@@ -3439,32 +8818,23 @@ class PracticePage(QWidget):
         self.main = main_window
         self.pkg = None
         self.session = None
-        # 关闭 OSD / 标题等，减少 Windows 下嵌入 VLC 时 Direct3D 与主线程消息循环的冲突。
-        # ⚠️ 传参必须用**列表**：python-vlc 把单个字符串当成「一个」参数，
-        #    写成 "--a --b" 时后面所有选项都会被吞掉。
-        # ⚠️ 但注意：这里的 --avcodec-hw=none 对 VLC 3.0 的 D3D11VA **实测无效**
-        #    （日志仍出现 "Using D3D11VA ... for hardware decoding"）。
-        #    真正能禁用硬解的是 **媒体级** 选项，见 `_make_media()`：
-        #        media.add_option(":avcodec-hw=none")
-        #    这里的参数保留作兜底（万一某些版本认它），真正的开关在 _make_media。
-        self.vlc_instance = vlc.Instance([
-            "--no-video-title-show",
-            "--no-osd",
-            "--no-snapshot-preview",
-            "--avcodec-hw=none",          # ⚠️ Instance 级实测无效，真正生效的是 _make_media 的 media 级选项
-        ])
-        if self.vlc_instance is None:
-            raise RuntimeError(
-                "VLC 初始化失败：无法创建 vlc.Instance()。\n"
-                "请确认 G:\\emm\\VLC\\ 目录存在且包含完整的 VLC 插件（plugins 文件夹）。\n"
-                "如果根目录有 libvlc.dll，请尝试将其删除或重命名，让程序使用 VLC\\ 子目录下的完整版本。"
-            )
-        self.player = self.vlc_instance.media_player_new()
+        # 播放后端 = mpv（libmpv）。已彻底移除 python-vlc：不再加载 libvlc.dll。
+        # 实例参数（禁硬解 / 关输入接管 / 常驻复用等）见下方 mpv 小节 `_MpvPlayer._ensure()`。
+        if not MPV_AVAILABLE:
+            # ❗文案由 _init_mpv_backend() 结构化生成：文件在但加载不了时要说清
+            #   Windows 错误码和真实原因，不能再笼统写「找不到 libmpv」。
+            raise RuntimeError(_mpv_failure_text())
+        self.player_backend = _MpvInstance()
+        self.player = self.player_backend.media_player_new()
         self.timer = QTimer()
         self.timer.timeout.connect(self._on_tick)
         self._current_phase = None
         self._phase_end_time = 0
         self._timer_callback = None
+        # ⚠️ 必须在 __init__ 里初始化：_reset_page_state() 只在退出/进入页面时调用，
+        #    而 mpv 的「播放结束」事件可能在开考前（如残留媒体自然播完）就触发
+        #    _on_player_ended → 读 self._audio_callback → AttributeError。
+        self._audio_callback = None
         self._teardown_done = False  # 守卫标志：teardown 后所有延迟回调应跳过
         self._audio_frames = []
         self._stream = None
@@ -3480,108 +8850,372 @@ class PracticePage(QWidget):
         self._b_moments = []
         self._win_key_blocker = None
         self._fullscreen = False
-        # VLC 视频嵌入到 Qt 的 video_frame（set_hwnd）；点击由 _disable_vlc_input 禁用其输入
-        self._vlc_parent_hwnd = None
-        # ⚠️ 这两个事件的回调都在 VLC 线程里跑：只能 emit 信号（线程安全），
-        #    由 Qt 队列回主线程执行真正的处理 —— 直接调 QTimer.singleShot 会得到
-        #    "QObject::startTimer: Timers can only be used with threads started with QThread"
-        #    并可能让定时器在错误线程触发 → 播放中闪退。
-        self.signal_vlc_playing.connect(self._on_vlc_playing)
-        self.signal_vlc_ended.connect(self._on_vlc_ended)
+        # mpv 视频嵌入到 Qt 的 video_frame（wid）；mpv 的输入接管已在实例参数里关掉，
+        # 所以不需要任何 Win32 的"禁用子窗口输入"把戏。
+        # ⚠️ 这两个事件的回调跑在 python-mpv 的**事件线程**里：只能 emit 信号（线程安全），
+        #    由 Qt 队列回主线程执行真正的处理 —— 直接在回调里碰 Qt 会闪退。
+        self.signal_player_playing.connect(self._on_player_playing)
+        self.signal_player_ended.connect(self._on_player_ended)
         self.player.event_manager().event_attach(
-            vlc.EventType.MediaPlayerPlaying, lambda e: self.signal_vlc_playing.emit())
+            MPVC.EVT_PLAYING, lambda e: self.signal_player_playing.emit())
         self.player.event_manager().event_attach(
-            vlc.EventType.MediaPlayerEndReached, lambda e: self.signal_vlc_ended.emit())
+            MPVC.EVT_ENDED, lambda e: self.signal_player_ended.emit())
 
         self.setup_ui()
+        # 提前把 video_frame 的句柄交给播放器并预热实例（都在主线程做），
+        # 避免首次播放时才创建实例/视频窗口带来不确定性。约 10~20ms，一次性成本。
+        try:
+            self.player.set_hwnd(int(self.video_frame.winId()))
+            self.player.prewarm()
+        except Exception as _e:
+            print(f"[MPV] 预热失败（不影响正常播放）: {_e}")
         self.signal_update_display.connect(self._update_display)
         self.signal_tts_ready.connect(self._prepare_tts_done)
         self.signal_tts_next.connect(self._on_tts_next)
         self.signal_tts_file_ready.connect(self._on_tts_file_ready)
         self.signal_finished.connect(self._on_exam_finished)
 
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_video_frame()
+
+    def eventFilter(self, obj, ev):
+        if (obj is getattr(self, "video_container", None)
+                and ev.type() == QEvent.Resize):
+            self._fit_video_frame()
+        return super().eventFilter(obj, ev)
+
+    def _fit_video_frame(self):
+        """把 mpv 画布锁成 16:9 并居中，消除窗口过宽时左右两条黑边。
+
+        mpv 保持视频比例渲染：画布比 16:9 宽，多出来的两侧就由 mpv 填黑
+        （pillarbox）。把画布本身裁到 16:9，视频正好铺满，没有可填黑的区域；
+        容器/画布底色也已换成与文字页一致的浅色，非 16:9 素材的留白不再是黑框。
+        """
+        vf = getattr(self, "video_frame", None)
+        vc = getattr(self, "video_container", None)
+        if vf is None or vc is None:
+            return
+        cw, ch = vc.width(), vc.height()
+        if cw < 120 or ch < 120:
+            return
+        w = min(cw, int(ch * 16 / 9))
+        h = min(ch, int(w * 9 / 16))
+        # 尺寸没变就别再 setFixedSize，避免 resize ↔ 布局来回抖动
+        if vf.width() != w or vf.height() != h:
+            vf.setFixedSize(w, h)
+
     def setup_ui(self):
-        layout = QVBoxLayout()
+        # 与首页 / 弹窗同源：渐变底 + 白色圆角卡 + 单色线性图标 + 全局按钮。
+        # ❗只改视觉：控件名、显示栈、mpv 视频句柄、按钮信号全部保持原样。
+        self.setObjectName("practiceRoot")
+        self.setStyleSheet(
+            f"#practiceRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 20, 28, 18)
+        root.setSpacing(14)
+
+        # ── 顶部头卡：模式徽标 + 步骤标题/说明 + 倒计时胶囊 ──
+        head = QFrame()
+        head.setObjectName("prHead")
+        head.setStyleSheet(
+            f"#prHead{{background:{D_CARD};border:1px solid {D_BD};border-radius:14px;}}")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(18, 13, 18, 13)
+        hl.setSpacing(14)
+        self.mode_chip = QLabel("练习")
+        self.mode_chip.setAlignment(Qt.AlignCenter)
+        self.mode_chip.setFixedHeight(28)
+        _bind_font(self.mode_chip, 13, medium=True)
+        hl.addWidget(self.mode_chip, 0, Qt.AlignTop)
+        tcol = QVBoxLayout()
+        tcol.setSpacing(5)
         self.main_label = QLabel("准备开始练习")
-        self.main_label.setAlignment(Qt.AlignCenter)
-        self.main_label.setStyleSheet("font-size:28px; font-weight:bold;")
+        self.main_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.main_label.setWordWrap(True)
+        _bind_font(self.main_label, 20, medium=True)
+        self.main_label.setStyleSheet(f"color:{D_TEXT}; background:transparent;")
         self.sub_label = QLabel("")
-        self.sub_label.setAlignment(Qt.AlignCenter)
-        self.sub_label.setStyleSheet("font-size:18px; color:gray;")
+        self.sub_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.sub_label.setWordWrap(True)
+        _bind_font(self.sub_label, 13)
+        self.sub_label.setStyleSheet(f"color:{D_SUB}; background:transparent;")
+        tcol.addWidget(self.main_label)
+        tcol.addWidget(self.sub_label)
+        hl.addLayout(tcol, 1)
         self.countdown_label = QLabel("")
         self.countdown_label.setAlignment(Qt.AlignCenter)
-        self.countdown_label.setStyleSheet("font-size:20px; color:#e74c3c; font-weight:bold;")
+        _bind_font(self.countdown_label, 14, medium=True)
+        self.countdown_label.setStyleSheet(
+            "background:#FFF7E8; border:1px solid #F0E3B8; border-radius:16px;"
+            " padding:6px 16px; color:#8A6D1F;")
         self.countdown_label.hide()
+        hl.addWidget(self.countdown_label, 0, Qt.AlignTop | Qt.AlignRight)
+        root.addWidget(head)
+        self._apply_mode_chip()
 
-        # 视频区：用 video_frame 作为 VLC 的嵌入画布（set_hwnd 把视频渲染到这个原生窗口）。
-        # 点击问题在 _disable_vlc_input 里通过禁用视频子窗口输入解决，不再单独开窗口。
+        # ── 内容卡：视频 / 文本 / 情景配图三层都收进同一张白卡 ──
+        stage = QFrame()
+        stage.setObjectName("prStage")
+        stage.setStyleSheet(
+            f"#prStage{{background:{D_CARD};border:1px solid {D_BD};border-radius:14px;}}")
+        sl = QVBoxLayout(stage)
+        sl.setContentsMargins(12, 12, 12, 12)
+        sl.setSpacing(0)
+
+        # 视频区：video_frame 作为 mpv 的嵌入画布（set_hwnd/wid 把视频渲染到这个原生窗口）。
+        # 点击已被 mpv 实例参数（input_default_bindings=no / input_vo_keyboard=no）关闭。
         self.video_container = QFrame()
-        self.video_container.setStyleSheet("background:black;")
+        # ❗11-14：底色改成与文字页一致的浅色（原来 #111820 深色，
+        #   mpv 保持比例留白时会显成左右两条黑框）。
+        self.video_container.setStyleSheet("background:#FBFDFF; border-radius:8px;")
         _grid = QGridLayout(self.video_container)
         _grid.setContentsMargins(0, 0, 0, 0)
         self.video_frame = QFrame()
-        self.video_frame.setStyleSheet("background:black;")
-        # ⚠️ 让 Qt 一开始就把 video_frame 建成原生窗口：
-        # 普通 QFrame 的 winId() 是 Qt **隐式**创建的，reparent / 显示隐藏 / 全屏切换
-        # 都可能把它销毁重建 → 句柄变了 → VLC 被迫销毁并重建整个 vout
-        # （每次都要新建 D3D11 设备 + 分配 surface 池，实测一次播放建 2~3 个），
-        # 而 vout 越多，stop() 收尾越慢（实测 484 / 821 / 1273 ms）。
-        # WA_DontCreateNativeAncestors：别把祖先也变成原生窗口，减少句柄变动面。
+        self.video_frame.setStyleSheet("background:#FBFDFF;")
+        # ⚠️ 让 Qt 一开始就把 video_frame 建成原生窗口：普通 QFrame 的 winId() 是隐式创建的，
+        #    reparent / 显示隐藏 / 全屏切换都可能把它销毁重建 → 句柄变了 → mpv 要重新绑定 wid。
+        #    WA_DontCreateNativeAncestors：别把祖先也变成原生窗口，减少句柄变动面。
         self.video_frame.setAttribute(Qt.WA_NativeWindow, True)
         self.video_frame.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
-        _grid.addWidget(self.video_frame, 0, 0)
+        # ❗画布按 16:9 居中（见 _fit_video_frame）：窗口再宽也不会多出
+        #   「可填黑」的区域，从根上消掉 pillarbox。
+        _grid.addWidget(self.video_frame, 0, 0, Qt.AlignCenter)
+        # 切页时 QStackedWidget 给隐藏页的是旧 640×480 几何，只靠
+        # currentChanged + singleShot(0) 会把画布锁小；监听容器真实的
+        # Resize 事件，几何一确定就按最终尺寸重算。
+        self.video_container.installEventFilter(self)
         self.text_display = QTextEdit()
         self.text_display.setReadOnly(True)
-        self.text_display.setStyleSheet("font-size:18px;")
+        _bind_font(self.text_display, 18)
+        self.text_display.setStyleSheet(
+            f"QTextEdit {{ background:#FBFDFF; border:1px solid {D_LINE};"
+            f" border-radius:8px; padding:18px 22px; color:{D_TEXT}; }}")
         self.display_stack = QStackedWidget()
         self.display_stack.addWidget(self.video_container)
         self.display_stack.addWidget(self.text_display)
+        # 切到视频页时容器几何才最终确定，延一帧再按 16:9 重算画布
+        self.display_stack.currentChanged.connect(
+            lambda _i: QTimer.singleShot(0, self._fit_video_frame))
+        # 情景介绍配图页：题目包里带图片时优先展示图片（2026-11-07）
+        self.situation_display = QWidget()
+        sd = QVBoxLayout(self.situation_display)
+        sd.setContentsMargins(24, 10, 24, 10)
+        sd.setSpacing(10)
+        self.situation_image_view = _AspectImageLabel()
+        self.situation_image_view.setStyleSheet(
+            f"background:#FBFDFF; border:1px solid {D_LINE}; border-radius:10px;")
+        sd.addWidget(self.situation_image_view, 1)
+        self.situation_text_view = QLabel("")
+        self.situation_text_view.setWordWrap(True)
+        self.situation_text_view.setAlignment(Qt.AlignCenter)
+        _bind_font(self.situation_text_view, 15)
+        self.situation_text_view.setStyleSheet(f"color:{D_SUB}; background:transparent;")
+        sd.addWidget(self.situation_text_view, 0)
+        self.display_stack.addWidget(self.situation_display)
+        self._situation_img_loaded = None  # 缓存已载入的图片路径，避免每步重复解码
+        sl.addWidget(self.display_stack, 1)
+        root.addWidget(stage, 1)
 
-        # 录音指示：作为 video_container 的子控件居中显示（最开始的版本）
-        self.recording_overlay = QLabel("🔴 录音中...", self.video_container)
-        self.recording_overlay.setAlignment(Qt.AlignCenter)
-        self.recording_overlay.setStyleSheet("color:white; font-size:28px; background:rgba(0,0,0,150); border-radius:10px;")
-        self.recording_overlay.setFixedSize(200, 60)
-        self.recording_overlay.move((self.video_container.width() - 200) // 2, 20)
-        self.recording_overlay.hide()
+        # ❗视频上的「录音中」胶囊已按用户要求移除（2026-11-20）：
+        #   录音状态只靠底部倒计时条 + 「结束录音」按钮表达，画面不再叠任何浮层。
 
-        layout.addWidget(self.main_label)
-        layout.addWidget(self.sub_label)
-        layout.addWidget(self.countdown_label)
-        layout.addWidget(self.display_stack)
+        # ── 底部按钮：返回主页靠左，上一步 / 跳过靠右 ──
+        # 布局：[返回主页] ———stretch——— [开始练习][上一步][跳过]
+        # 录音时隐藏返回主页/开始练习/上一步，进度条插在「跳过（→结束录音）」前面占满整行。
+        # ❗「结束录音」就是 skip_btn 原地换字换色，不再另开按钮。
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        secondary = FluentMessageDialog._btn_qss("secondary")
+        primary = FluentMessageDialog._btn_qss("primary")
+        def _nav(text):
+            b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(38)
+            b.setMinimumWidth(104)
+            _bind_font(b, 13)
+            b.setStyleSheet(secondary)
+            return b
+        # 左：返回主页
+        self.back_btn = _nav("返回主页")
+        self.back_btn.clicked.connect(self._request_back)
+        foot.addWidget(self.back_btn)
+        # 中部弹性空白：把右侧三个按钮推到右端
+        self._foot_stretch = QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum)
+        foot.addItem(self._foot_stretch)
 
-        btn_layout = QHBoxLayout()
         self.start_btn = QPushButton("开始练习")
+        self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.start_btn.setFixedHeight(38)
+        self.start_btn.setMinimumWidth(120)
+        _bind_font(self.start_btn, 13, medium=True)
+        self.start_btn.setStyleSheet(primary)
         self.start_btn.clicked.connect(self.start_exam)
-        self.skip_btn = QPushButton("⏭  跳过")
-        self.skip_btn.setStyleSheet(
-            "QPushButton { background:#f39c12; color:white; border:1px solid #e67e22; font-weight:bold; }"
-            "QPushButton:disabled { background:#bdc3c7; color:#ecf0f1; }"
-            "QPushButton:hover:!disabled { background:#e67e22; }"
-        )
-        self.skip_btn.setEnabled(False)
-        self.skip_btn.clicked.connect(self._skip_current)
-        self.prev_btn = QPushButton("⏮  上一步")
-        self.prev_btn.setStyleSheet(
-            "QPushButton { background:#3498db; color:white; border:1px solid #2980b9; font-weight:bold; }"
-            "QPushButton:disabled { background:#bdc3c7; color:#ecf0f1; }"
-            "QPushButton:hover:!disabled { background:#2980b9; }"
-        )
+        foot.addWidget(self.start_btn)
+
+        # 录音倒计时条（录音时插在这里 → [进度条][结束录音]，其余按钮已隐藏）
+        self.rec_slot = QWidget()
+        self.rec_slot.setMinimumHeight(0)
+        self.rec_slot.setMaximumHeight(0)   # 默认收起，录音时动画展开到 26
+        rs = QHBoxLayout(self.rec_slot)
+        rs.setContentsMargins(0, 0, 0, 0)
+        rs.setSpacing(10)
+        self.rec_progress = _CountdownBar()
+        rs.addWidget(self.rec_progress, 1)
+        self.rec_time_label = QLabel("剩余 0 秒")
+        _bind_font(self.rec_time_label, 13, medium=True)
+        self.rec_time_label.setMinimumWidth(78)
+        self.rec_time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.rec_time_label.setStyleSheet("color:#E5524A; background:transparent;")
+        rs.addWidget(self.rec_time_label, 0)
+        foot.addWidget(self.rec_slot, 1)
+        self.rec_slot.hide()   # 非录音时彻底不占宽度
+
+        self.prev_btn = _nav("上一步")
+        self.prev_btn.setStyleSheet(self._step_qss())
+        _bind_font(self.prev_btn, 13, medium=True)   # 只加字重，不改尺寸
         self.prev_btn.setEnabled(False)
         self.prev_btn.clicked.connect(self._prev_current)
-        btn_back = QPushButton("返回主页")
-        btn_back.clicked.connect(self._request_back)
-        btn_layout.addWidget(self.start_btn)
-        btn_layout.addWidget(self.prev_btn)
-        btn_layout.addWidget(self.skip_btn)
-        btn_layout.addWidget(btn_back)
-        layout.addLayout(btn_layout)
-        self.setLayout(layout)
+        foot.addWidget(self.prev_btn)
+
+        self.skip_btn = _nav("跳过")
+        self.skip_btn.setStyleSheet(self._skip_qss(False))
+        _bind_font(self.skip_btn, 13, medium=True)   # 只加字重，不改尺寸
+        self.skip_btn.setEnabled(False)
+        self.skip_btn.clicked.connect(self._skip_current)
+        foot.addWidget(self.skip_btn)
+
+        self._foot_host = QWidget()
+        self._foot_host.setFixedHeight(56)
+        self._foot_host.setLayout(foot)
+        # 高度动画：0 → 26 展开 / 26 → 0 收起（不影响其它按钮位置）
+        self._rec_anim = QParallelAnimationGroup(self)
+        for _prop in (b"minimumHeight", b"maximumHeight"):
+            a = QPropertyAnimation(self.rec_slot, _prop, self)
+            a.setDuration(260)
+            a.setEasingCurve(QEasingCurve.OutCubic)
+            self._rec_anim.addAnimation(a)
+        self._rec_anim.finished.connect(self._on_rec_anim_done)
+        # 40ms 独立刷新进度条：用浮点剩余秒数，逐帧平滑，不按整秒跳格
+        self._rec_prog_timer = QTimer(self)
+        self._rec_prog_timer.setInterval(40)
+        self._rec_prog_timer.timeout.connect(self._update_rec_progress)
+        self._foot_rec_active = False
+        self._rec_total = 0.0
+        root.addWidget(self._foot_host)
         self.video_container.resizeEvent = self._resize_video
 
+    def _apply_mode_chip(self):
+        """顶栏模式徽标：与首页磁贴 / 模式选择弹窗 / 历史徽标共用一套模式色。"""
+        name, bg, bd, fg = self._MODE_CHIP.get(
+            getattr(self, "mode", "practice"), self._MODE_CHIP["practice"])
+        self.mode_chip.setText(name)
+        self.mode_chip.setStyleSheet(
+            f"background:{bg}; border:1px solid {bd}; border-radius:14px;"
+            f" padding:4px 14px; color:{fg};")
+
+    @staticmethod
+    def _step_qss():
+        """「上一步」按钮：淡蓝底 + 蓝色描边 + 深蓝字，比默认次按钮（白底灰字）显眼。
+
+        ❗用户要求「显眼但不要加大」——只提高对比度和字重，尺寸仍是 104×38。
+        """
+        return ("QPushButton { background:#EAF4FD; border:1px solid #A8D4F0;"
+                " border-radius:10px; padding:0 22px; color:#12628F; }"
+                "QPushButton:hover { background:#DDEEFB; border-color:#7BBFE8; }"
+                + _BTN_DISABLED_QSS)
+
+    @staticmethod
+    def _skip_qss(recording=False):
+        """跳过按钮两种状态：非录音=琥珀底深字，录音中=红底白字「结束录音」。
+        ❗_update_skip_label() 会动态重设样式，必须和 setup_ui 用同一套 QSS。"""
+        if recording:
+            return ("QPushButton { background:#E5524A; border:none; border-radius:10px;"
+                    " padding:0 22px; color:#FFFFFF; font-weight:bold; }"
+                    "QPushButton:hover { background:#D2433B; }"
+                    + _BTN_DISABLED_QSS)
+        return ("QPushButton { background:#FFF4DF; border:1px solid #E4BE6A;"
+                " border-radius:10px; padding:0 22px; color:#8A5A00; }"
+                "QPushButton:hover { background:#FFECCE; border-color:#D9AC4E; }"
+                + _BTN_DISABLED_QSS)
+
+    def _remaining_secs(self):
+        """倒计时统一口径：**向上取整**（不足 1 秒也算 1 秒），时间到才是 0。
+
+        ❗顶部「剩余时间：N 秒」胶囊与底部录音进度条必须共用这一个函数。
+        以前顶部 `int()` 向下取整（40.6→40）、底部 `int(+0.999)` 向上取整（40.6→41），
+        同一时刻两个数字差 1 秒，用户会以为是 bug。
+        """
+        return max(0, int(self._phase_end_time - time.time() + 0.999))
+
+    def _update_rec_progress(self):
+        """40ms 平滑刷新进度条；文字按整秒显示（1s1s 跳），不再带小数。
+
+        ❗分母 `_rec_total` 由 _set_timer() 写入；_start_recording() 之后、_set_timer()
+        之前的那一两帧还是 0，此时直接按满条画，避免除出天量值或跳到中间。
+        """
+        if not getattr(self, "_foot_rec_active", False):
+            return
+        left = self._phase_end_time - time.time()
+        sec = self._remaining_secs()       # 与顶部胶囊同一口径
+        total = getattr(self, "_rec_total", 0.0)
+        if total <= 0:
+            self.rec_progress.frac = 1.0
+            self.rec_time_label.setText(f"剩余 {sec} 秒")
+            return
+        ratio = max(0.0, min(1.0, left / total))
+        self.rec_progress.frac = ratio      # 自绘条：剩余贴左，右端随时间往左退
+        self.rec_time_label.setText(f"剩余 {sec} 秒")
+
+    def _set_recording_foot(self, active):
+        """录音开始 → 隐藏其余按钮，进度条独占整行并从右往左展开；结束 → 还原按钮。"""
+        if getattr(self, "_foot_rec_active", False) == active:
+            return
+        self._foot_rec_active = active
+        # ❗录音时隐藏「返回主页 / 上一步 / 开始」，只留进度条 + 结束录音按钮；
+        #   进度条 rec_slot 的 stretch=1 会占满被让出的空间。
+        self.back_btn.setVisible(not active)
+        self.prev_btn.setVisible(not active and getattr(self, "_exam_active", False))
+        self._rec_anim.stop()
+        sec = self._remaining_secs()
+        self.rec_time_label.setText(f"剩余 {sec} 秒")
+        a_min, a_max = self._rec_anim.animationAt(0), self._rec_anim.animationAt(1)
+        if active:
+            self.rec_slot.show()
+            self._foot_stretch.changeSize(0, 0)   # 让进度条吃掉整行剩余宽度
+            # 结束录音不要跟着撑满，固定常规宽度，把空间让给进度条
+            self.skip_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            self.skip_btn.setFixedWidth(118)
+            self.rec_progress.frac = 0.0
+            a_min.setStartValue(0);  a_min.setEndValue(26)
+            a_max.setStartValue(0);  a_max.setEndValue(26)
+            # 入场动画：细条从右端往左"刷"满（320ms），随后交给 40ms 实时刷新
+            self.rec_progress.play_intro(1.0)
+            self._rec_prog_timer.start()
+        else:
+            self._rec_prog_timer.stop()
+            self._foot_stretch.changeSize(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum)
+            self.skip_btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            self.skip_btn.setMinimumWidth(104)
+            self.skip_btn.setMaximumWidth(16777215)
+            self.rec_progress.frac = 0.0
+            a_min.setStartValue(self.rec_slot.minimumHeight()); a_min.setEndValue(0)
+            a_max.setStartValue(self.rec_slot.maximumHeight()); a_max.setEndValue(0)
+        self._rec_anim.start()
+
+    def _on_rec_anim_done(self):
+        """收起动画结束后才真正隐藏 rec_slot，避免布局抖动。"""
+        if not self._foot_rec_active:
+            self.rec_slot.hide()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_video_frame()
+
     def _resize_video(self, event):
-        """video_container 尺寸变化时，重新居中录音提示。"""
-        self.recording_overlay.move((self.video_container.width() - 200) // 2, 20)
+        """video_container 尺寸变化时的回调（当前无浮层需要重排，保留钩子）。"""
+        pass
 
     # ---------- 退出 / 收尾 ----------
     def _request_back(self):
@@ -3591,7 +9225,7 @@ class PracticePage(QWidget):
 
     def _confirm_abort(self):
         """考试中途退出的确认提示。返回 True 表示确认退出。"""
-        reply = QMessageBox.warning(
+        reply = FluentMessageDialog.warning(
             self, "确认退出",
             "中途退出将保存当前进度与已录制音频，下次可从本次位置继续。\n确定要退出吗？",
             QMessageBox.Yes | QMessageBox.No)
@@ -3600,10 +9234,11 @@ class PracticePage(QWidget):
     def request_exit(self):
         """返回 True 表示允许退出（已确认或无需确认）。
 
-        ⚠️ 这里**不要**额外做「解绑嵌入窗口」（`set_hwnd(0)`）来"帮助"停止：
-        实测 Windows 上 set_hwnd(0) 不解绑，反而让 VLC 把视频窗口重挂到桌面、
-        销毁并重建整个 vout（D3D11 设备 + surface 池），stop() 直接慢 3 倍。
-        停止一律交给 `_stop_video()`（内部在后台线程 stop，主线程只等 50ms 就走）。"""
+        ⚠️ 这里**不要**额外做「解绑嵌入窗口」来"帮助"停止：
+        实测 Windows 上把 VLC 的 set_hwnd(0) 不解绑，反而把视频窗口重挂到桌面、
+        销毁并重建整个 vout，stop() 直接慢 3 倍；mpv 同理（wid 换 0 会重建渲染上下文）。
+        停止一律交给 `_stop_video()`——mpv 侧是主线程同步发一条异步 stop 命令，
+        实测 0.4~0.7ms，完全不拖慢退出流程。"""
         if self._exam_active:
             if not self._confirm_abort():
                 return False
@@ -3619,7 +9254,7 @@ class PracticePage(QWidget):
         self._cancel_tts()
         if self._tts_thread and self._tts_thread.is_alive():
             self._tts_thread.join(timeout=0.5)
-        # 停止 VLC（后台线程 stop，主线程只等 50ms，不会拖住退出流程）
+        # 停止播放（mpv：主线程同步发异步 stop，实测 <1ms，不会拖住退出流程）
         self._stop_video()
         self.player.audio_set_volume(100)
         # 先把正在录的音保存下来，再把进度写入文件
@@ -3647,8 +9282,12 @@ class PracticePage(QWidget):
         self._is_recording = False
         self._audio_frames = []
         self.countdown_label.hide()
-        self.recording_overlay.hide()
         self._stop_video()
+        # ❗重进时必须把内容区清空：否则恢复进度弹窗背后还挂着上一套题的
+        #   Part A/情景介绍文字（用户截图「重进时后面还是原来的内容」）。
+        self.text_display.clear()
+        self.situation_text_view.setText("")
+        self._situation_img_loaded = None
         self.display_stack.setCurrentWidget(self.text_display)
         self.main_label.setText("准备开始" + self._mode_text())
         self.sub_label.setText("")
@@ -3806,17 +9445,18 @@ class PracticePage(QWidget):
             return
         mode_text = self._mode_text()
         desc = self._describe_progress(saved)
-        msg = QMessageBox(self)
-        msg.setWindowTitle("恢复进度")
-        msg.setText(f"检测到未完成的{mode_text}进度：\n\n{desc}\n\n是否继续？")
-        btn_continue = msg.addButton("继续" + mode_text, QMessageBox.AcceptRole)
-        btn_restart = msg.addButton("重新开始", QMessageBox.RejectRole)
-        msg.setDefaultButton(btn_continue)
-        msg.exec_()
-        clicked = msg.clickedButton()
-        if clicked == btn_continue:
+        dlg = FluentMessageDialog(
+            self, "恢复进度",
+            f"检测到未完成的{mode_text}进度：\n\n{desc}\n\n是否继续？",
+            icon=D_ICON_INFO, icon_color="#0A9BE0",
+            buttons=(("继续" + mode_text, "primary", "continue"),
+                     ("重新开始", "secondary", "restart")),
+            default_key="continue", min_width=520)
+        dlg.exec_()
+        clicked = dlg.clicked_key
+        if clicked == "continue":
             self._restore_progress(saved)
-        elif clicked == btn_restart:
+        elif clicked == "restart":
             # 重新开始：清除进度文件与已录制音频，回到开考前初始状态
             self._clear_progress(delete_recordings=True)
             self.start_btn.setText("开始" + self._mode_text())
@@ -3853,9 +9493,13 @@ class PracticePage(QWidget):
             self._block_windows_key()
 
         phase = data.get("phase")
-        # 试音阶段：如果上次正在录音，直接回到试音录音；否则从头准备
-        # （专项训练不会进入试音阶段，这里仅练习/模考会命中）
+        # 试音阶段：仅模考会写这个 phase；练习/专项已免试音，
+        # 这里命中说明是旧进度文件，直接转进首个篇目。
         if phase == "mic":
+            # 练习模式已免试音：旧进度文件若停在 mic 阶段，直接进首篇
+            if self.mode != "exam":
+                self._start_first_selected_part()
+                return
             self._prepare_text = data.get("prepare_text", "")
             if data.get("mic_test_active"):
                 self._mic_test()
@@ -4081,19 +9725,11 @@ class PracticePage(QWidget):
         if self.mode == "exam":
             return
         if getattr(self, "_is_recording", False):
-            self.skip_btn.setText("⏹  结束录音")
-            self.skip_btn.setStyleSheet(
-                "QPushButton { background:#e74c3c; color:white; border:1px solid #c0392b; font-weight:bold; }"
-                "QPushButton:disabled { background:#bdc3c7; color:#ecf0f1; }"
-                "QPushButton:hover:!disabled { background:#c0392b; }"
-            )
+            self.skip_btn.setText("结束录音")
+            self.skip_btn.setStyleSheet(self._skip_qss(True))
         else:
-            self.skip_btn.setText("⏭  跳过")
-            self.skip_btn.setStyleSheet(
-                "QPushButton { background:#f39c12; color:white; border:1px solid #e67e22; font-weight:bold; }"
-                "QPushButton:disabled { background:#bdc3c7; color:#ecf0f1; }"
-                "QPushButton:hover:!disabled { background:#e67e22; }"
-            )
+            self.skip_btn.setText("跳过")
+            self.skip_btn.setStyleSheet(self._skip_qss(False))
 
     def _update_nav_buttons(self):
         """根据模式与考试状态更新跳过/上一步按钮：
@@ -4104,14 +9740,21 @@ class PracticePage(QWidget):
           2. A-intro（Part A 开头介绍，step=0）
           3. 录音中
         其余所有页面（A 段其余步骤、B 段全部、C 段全部）上一步均可点。"""
+        active = getattr(self, "_exam_active", False)
+        rec = getattr(self, "_is_recording", False)
+        # ❗开考后「开始练习/模考」按钮已无用（点了也不会重启），直接隐藏而不是置灰；
+        #   回到未开考状态再显示。模考模式同样适用。
+        self.start_btn.setVisible(not active)
+        # 录音中：返回主页被进度条覆盖，只留「结束录音」按钮（模考也要走这一步，
+        # 否则模考录音结束后返回主页会一直隐藏）
+        self.back_btn.setVisible(not rec)
         if self.mode == "exam":
             self.skip_btn.setVisible(False)
             self.prev_btn.setVisible(False)
             return
         self.skip_btn.setVisible(True)
-        self.prev_btn.setVisible(True)
-        active = getattr(self, "_exam_active", False)
-        rec = getattr(self, "_is_recording", False)
+        # 录音中：上一步被进度条覆盖
+        self.prev_btn.setVisible(not rec)
         # 跳过按钮：考试中始终可用；录音中它化身「结束录音」（见 _update_skip_label）
         self.skip_btn.setEnabled(active)
         # 上一步按钮：仅在 试音开头 / 首篇开头 / 录音中 禁用
@@ -4133,7 +9776,7 @@ class PracticePage(QWidget):
 
     def set_mode(self, mode, parts=None):
         """设置模式：
-        - 'practice' 练习模式：可跳过 / 上一步，开头试音也能跳过；
+        - 'practice' 练习模式：可跳过 / 上一步，免试音（麦克风测试在首页右上角）；
         - 'exam'    模考模式：跳过 / 上一步 均禁用且隐藏，试音也不能跳过；
         - 'special' 专项训练：可跳过 / 上一步，免试音，只跑 parts 选定的篇目。"""
         self.mode = mode
@@ -4143,6 +9786,7 @@ class PracticePage(QWidget):
         else:
             self.selected_parts = {"A", "B", "C"}   # 练习/模考永远是完整流程
         self.start_btn.setText("开始" + self._mode_text())
+        self._apply_mode_chip()
         self._reset_page_state()
 
     # ---- 专项训练：篇目选择与流转 ----
@@ -4186,7 +9830,7 @@ class PracticePage(QWidget):
         first = self._first_selected_part()
         if first is None:
             self._reset_page_state()
-            QMessageBox.warning(self, "专项训练", "请先选择要训练的篇目（A / B / C）")
+            FluentMessageDialog.warning(self, "专项训练", "请先选择要训练的篇目（A / B / C）")
             return
         self._start_part_phase(first)
 
@@ -4218,10 +9862,12 @@ class PracticePage(QWidget):
         if self.mode == "exam":
             self._enter_fullscreen()
             self._block_windows_key()
-        if self.mode == "special":
-            # 专项训练：免试音，直接进入第一个选定篇目
+        if self.mode in ("special", "practice"):
+            # 专项训练 / 练习：免试音，直接进入第一个选定篇目
+            # （麦克风测试已移到首页右上角的独立入口，不再占开场流程）
             self._start_first_selected_part()
         else:
+            # 仅模考保留「准备阶段 + 麦克风测试」
             self._prepare_phase()
 
     def _prepare_phase(self):
@@ -4255,10 +9901,8 @@ class PracticePage(QWidget):
         test_path = self._save_recording("mic_test")
         if os.path.exists(test_path):
             # 练习/模考统一：播放录音 → 弹窗确认 → 进入 Part A
-            media = self._make_media(test_path)
-            self.player.set_media(media)
-            self.player.play()
-            reply = QMessageBox.question(self, "麦克风测试", "录音回放中，麦克风是否正常？",
+            self._play_media_async(self._make_media(test_path), 100)
+            reply = FluentMessageDialog.question(self, "麦克风测试", "录音回放中，麦克风是否正常？",
                                          QMessageBox.Yes | QMessageBox.No)
             self._stop_video()
             if reply == QMessageBox.Yes:
@@ -4275,21 +9919,31 @@ class PracticePage(QWidget):
                     pass
                 self._mic_test()
         else:
-            QMessageBox.warning(self, "错误", "录音失败，请检查设备")
+            FluentMessageDialog.warning(self, "错误", "录音失败，请检查设备")
             self._mic_test()
+
+    def _play_media_async(self, media, volume=100):
+        """起播一个媒体（统一走 mpv 同步快路径 `_mpv_sync_apply`）。
+
+        方法名沿用了旧称（原来是为了"把装媒体/起播丢到后台线程"才叫 async）；
+        mpv 下所有命令本来就是异步且亚毫秒返回的，主线程直接调用即可，
+        实测套后台线程反而会在「视频→音频」切换时偶发原生崩溃（见 _mpv_sync_apply 注释）。
+        """
+        if self._teardown_done:
+            return
+        self._mpv_sync_apply(media, volume, None)
 
     def _player_play_then(self, media_path, callback):
         """回放音频，结束后回调（自动清理临时文件）。"""
-        self.player.set_media(self._make_media(media_path))
-        self.player.play()
-        m = self.player.get_media()
+        media = self._make_media(media_path)
         duration = 0
         try:
-            duration = m.get_duration()
+            duration = media.get_duration()
         except Exception:
             duration = 0
         # 至少给一个最短回放时间，避免 0 时长直接跳过
         wait_ms = max(1500, int(duration) + 300) if duration and duration > 0 else 3000
+        self._play_media_async(media, 100)
         self._set_timer(wait_ms / 1000.0, lambda: self._on_playback_done(media_path, callback))
 
     def _on_playback_done(self, media_path, callback):
@@ -4310,21 +9964,28 @@ class PracticePage(QWidget):
         self._tts_thread.daemon = True
         self._tts_thread.start()
 
+    def _keep_audio_display(self):
+        """播音频前选显示页：已在「情景配图页」就保持不动（图片 + 文字继续挂着），
+        其它情况照旧停在文本区。
+
+        ❗Part B「听对话」播原文时原先会被强制切回 text_display，导致上一步
+        「情景介绍」的图片突然消失（2026-11-07 录屏反馈）。这里改成只在
+        「当前不是配图页」时才切，配图页由 _update_display() 统一管理。"""
+        if self.display_stack.currentWidget() is not self.situation_display:
+            self.display_stack.setCurrentWidget(self.text_display)
+
     def _speak_or_play_audio(self, text, audio_path, callback):
         """优先播放音频文件，否则用 TTS 朗读文本；播放/朗读结束后触发 callback。
 
-        Part B / Part C 共用：有音频且文件存在 → VLC 播放（结束回调 _on_vlc_ended）；
+        Part B / Part C 共用：有音频且文件存在 → mpv 播放（结束回调 _on_player_ended）；
         否则 → TTS 朗读（结束回调 _on_tts_next）。"""
         if audio_path and os.path.exists(audio_path):
             self._audio_callback = callback
-            media = self._make_media(audio_path)
-            self.player.set_media(media)
-            self.player.play()
-            self.display_stack.setCurrentWidget(self.text_display)  # 只播声音，停在文本区
-            QTimer.singleShot(80, lambda: self._delayed_set_volume(100))
+            self._keep_audio_display()
+            self._play_media_async(self._make_media(audio_path), 100)
         else:
             if audio_path:
-                QMessageBox.warning(self, "警告", "音频文件不存在，改用 TTS 朗读")
+                FluentMessageDialog.warning(self, "警告", "音频文件不存在，改用 TTS 朗读")
             self._set_tts_callback(callback)
             self._start_tts(text, self.signal_tts_next)
 
@@ -4336,11 +9997,8 @@ class PracticePage(QWidget):
         resolved = _resolve_resource_file(path)
         if resolved and os.path.isfile(resolved):
             self._audio_callback = callback
-            media = self._make_media(resolved)
-            self.player.set_media(media)
-            self.player.play()
-            self.display_stack.setCurrentWidget(self.text_display)
-            QTimer.singleShot(80, lambda: self._delayed_set_volume(100))
+            self._keep_audio_display()
+            self._play_media_async(self._make_media(resolved), 100)
         else:
             # 文件缺失时直接回调（不阻塞流程）
             callback()
@@ -4353,7 +10011,7 @@ class PracticePage(QWidget):
         Part B/C 也能保留滴声前已显示的录音准备界面。
 
         触发机制：用 di.mp3 的 duration 定时器直接触发 callback（di.mp3 只有
-        约 470ms，真机 VLC 对这种极短音频的 EndReached 事件经常不发/延迟，
+        约 470ms，播放器对这种极短音频的结束事件经常不发/延迟，
         纯靠事件会卡住，所以改用纯定时器 100% 兜底）。"""
         path = os.path.join("material", "di.mp3")
         resolved = _resolve_resource_file(path)
@@ -4364,14 +10022,14 @@ class PracticePage(QWidget):
                 if not fired[0]:
                     fired[0] = True
                     callback()
-            self.player.set_media(self._make_media(resolved))
-            self.player.play()
-            QTimer.singleShot(80, lambda: self._delayed_set_volume(100))
+            media = self._make_media(resolved)
             # 用 duration + 缓冲 定时器触发回调（不依赖 EndReached 事件）
+            # 注：media 未解析时 get_duration() 通常返回 -1 → 走 1000ms 兜底（与原逻辑一致）
             try:
-                duration_ms = self.player.get_media().get_duration()
+                duration_ms = media.get_duration()
             except Exception:
                 duration_ms = 0
+            self._play_media_async(media, 100)
             if duration_ms and duration_ms > 0:
                 wait_ms = max(800, int(duration_ms) + 300)
             else:
@@ -4381,7 +10039,7 @@ class PracticePage(QWidget):
             callback()
 
     def _tts_runner(self, text, signal, force_fallback=False):
-        # 优先 edge-tts（神经网络语音）：生成 mp3 后回主线程用 VLC 播放，播完再触发 signal
+        # 优先 edge-tts（神经网络语音）：生成 mp3 后回主线程用 mpv 播放，播完再触发 signal
         if not force_fallback and EDGE_TTS_AVAILABLE and text and text.strip():
             try:
                 os.makedirs(TTS_EDGE_DIR, exist_ok=True)
@@ -4399,7 +10057,7 @@ class PracticePage(QWidget):
             signal.emit()
 
     def _on_tts_file_ready(self, path):
-        """主线程：播放 edge-tts 生成的音频，播完由 _on_vlc_ended 触发 _tts_file_done。"""
+        """主线程：播放 edge-tts 生成的音频，播完由 _on_player_ended 触发 _tts_file_done。"""
         if self._teardown_done:
             return
         if not path or not os.path.exists(path):
@@ -4410,11 +10068,8 @@ class PracticePage(QWidget):
                 sig.emit()
             return
         self._audio_callback = self._tts_file_done
-        media = self._make_media(path)
-        self.player.set_media(media)
-        self.player.play()
-        self.display_stack.setCurrentWidget(self.text_display)  # 只播声音，停在文本区
-        QTimer.singleShot(80, lambda: self._delayed_set_volume(100))
+        self._keep_audio_display()
+        self._play_media_async(self._make_media(path), 100)
 
     def _tts_file_done(self):
         """edge-tts 音频播放完毕：清理临时文件，触发原 signal 继续流程。"""
@@ -4457,14 +10112,14 @@ class PracticePage(QWidget):
         self._step_index = 0
         video_path = self.pkg.partA_video_path
         if not video_path or not os.path.exists(video_path):
-            QMessageBox.critical(self, "错误", "Part A 视频文件不存在")
+            FluentMessageDialog.critical(self, "错误", "Part A 视频文件不存在")
             self.abort_exam()
             return
         # 先给一个兜底时长，避免解析卡住时界面无响应
         self.video_duration = 60
         self._parse_media = self._make_media(video_path)
         # 异步解析，不阻塞主线程消息循环
-        self._parse_media.parse_with_options(vlc.MediaParseFlag.local, 5000)
+        self._parse_media.parse_with_options(MPVC.PARSE_LOCAL, 5000)
         self.signal_update_display.emit("加载视频", "正在解析视频时长...")
         self._parse_attempts = 0
         self._parse_timer = QTimer(self)
@@ -4717,13 +10372,14 @@ class PracticePage(QWidget):
             else:
                 if self.pkg.partC_audio_path and os.path.exists(self.pkg.partC_audio_path):
                     self._audio_callback = self._next_partC_step
-                    media = self._make_media(self.pkg.partC_audio_path)
-                    self.player.set_media(media)
-                    self.player.play()
-                    self.display_stack.setCurrentWidget(self.text_display)  # 只播声音，停在文本区
-                    QTimer.singleShot(80, lambda: self._delayed_set_volume(100))
+                    self._keep_audio_display()
+                    self._play_media_async(self._make_media(self.pkg.partC_audio_path), 100)
+                elif (self.pkg.partC_tts_text or "").strip():
+                    # 选了「上传音频」却没选文件、但填了故事全文 → 退回 TTS，别直接弹警告
+                    self._set_tts_callback(self._next_partC_step)
+                    self._start_tts(self.pkg.partC_tts_text, self.signal_tts_next)
                 else:
-                    QMessageBox.warning(self, "警告", "Part C 音频文件不存在")
+                    FluentMessageDialog.warning(self, "警告", "Part C 音频文件不存在")
                     self._next_partC_step()
         elif s == 3:
             self._set_timer(5, self._next_partC_step)
@@ -4744,20 +10400,21 @@ class PracticePage(QWidget):
             self.session.partC_recording = self._save_recording("PartC")
             self.signal_finished.emit()
 
-    def _on_vlc_playing(self):
-        """（主线程）VLC 真正起播 —— VLC 会在这时重建视频子窗口，重新禁用其输入。
+    def _on_player_playing(self):
+        """（主线程）mpv 已加载并起播（file-loaded 事件）。
 
-        ⚠️ 这是 `signal_vlc_playing` 的槽，**必须**跑在主线程：
-        VLC 的 MediaPlayerPlaying 事件由 VLC 内部线程发出，回调里不能直接碰 Qt。"""
-        QTimer.singleShot(50, self._disable_vlc_input)
+        ⚠️ 这是 `signal_player_playing` 的槽，**必须**跑在主线程：
+        mpv 的 file-loaded 事件由 python-mpv 的事件线程发出，回调里不能直接碰 Qt。
+        目前这里不需要做任何事（输入接管已在实例参数里关掉），保留钩子便于将来扩展。"""
+        return
 
-    def _on_vlc_ended(self):
-        """（主线程）VLC 播放结束。
+    def _on_player_ended(self):
+        """（主线程）mpv 播放自然结束。
 
-        ⚠️ 由 `signal_vlc_ended` 从 VLC 线程转发过来。原实现在 VLC 线程里直接
-        `QTimer.singleShot(0, cb)`，会创建"挂在 VLC 线程上的定时器"（该线程没有 Qt
-        事件循环），既刷 `QObject::startTimer ...` 警告，又可能让后续步骤在错误线程
-        操作界面而闪退。现在统一由主线程处理。
+        ⚠️ 由 `signal_player_ended` 从 mpv 事件线程转发过来（靠 `eof-reached` 判定，
+        见 _MpvPlayer._on_eof_reached）。绝不能在事件线程里直接 `QTimer.singleShot` ——
+        那会创建"挂在 mpv 线程上的定时器"（该线程没有 Qt 事件循环），既刷
+        `QObject::startTimer ...` 警告，又可能让后续步骤在错误线程操作界面而闪退。
         """
         if self._teardown_done:
             return
@@ -4788,6 +10445,10 @@ class PracticePage(QWidget):
     # ---------- 计时器 ----------
     def _set_timer(self, seconds, callback=None):
         self._phase_end_time = time.time() + seconds
+        # 录音阶段的分母从这里取真实秒数（_start_recording 会提前把 _rec_total 清零）。
+        # 只在还没定过分母时写，避免阶段中途重设 timer 造成进度条跳动。
+        if getattr(self, "_is_recording", False) and getattr(self, "_rec_total", 0.0) <= 0:
+            self._rec_total = max(1.0, float(seconds))
         self._timer_callback = callback
         self.countdown_label.show()
         self.timer.start(100)
@@ -4795,8 +10456,9 @@ class PracticePage(QWidget):
     def _on_tick(self):
         if self._teardown_done:
             return
-        remaining = max(0, int(self._phase_end_time - time.time()))
+        remaining = self._remaining_secs()   # 与底部录音进度条同一取整口径，避免相差 1 秒
         self.countdown_label.setText(f"剩余时间：{remaining} 秒")
+        # 进度条由 40ms 独立定时器平滑刷新（见 _update_rec_progress），这里不再按整秒刷
         if time.time() >= self._phase_end_time:
             self.timer.stop()
             self.countdown_label.hide()
@@ -4916,7 +10578,10 @@ class PracticePage(QWidget):
                 pass
 
     def _skip_current(self):
-        """跳过：跳到下一个录音点 / 跳过开头试音（0.4s 缓冲，不显示）。练习/专项可用。"""
+        """跳过：跳到下一个录音点（0.4s 缓冲，不显示）。练习/专项可用。
+
+        注：开场试音现在只有模考会走，而模考禁用跳过；mic 分支留作旧进度兜底。
+        """
         if self.mode == "exam":
             return
         if self._current_phase not in ("mic", "partA", "partB", "partC"):
@@ -4985,110 +10650,58 @@ class PracticePage(QWidget):
     def _update_display(self, main, sub):
         self.main_label.setText(main)
         self.sub_label.setText(sub)
+        # 「情景介绍」(30s 自读) 与「听对话」(播放原文) 两步：题目包带了图片就
+        # 「优先选择图片」——图片占主体、文字退到下方作补充，两步排版完全一致。
+        # ❗只认这两个标题：三问 / 五答 / 提问引导等步骤要显示中文提示与问题，
+        #   仍然走原来的大文本框（保持原样）。要扩范围往这个元组里加标题即可。
+        # 图片无效 / 没配图时什么都不做，照旧走原来的文本页（老题目包零影响）。
+        if main in ("情景介绍", "听对话"):
+            img = getattr(self.pkg, "partB_situation_image", None)
+            if img and os.path.isfile(img):
+                if (getattr(self, "_situation_img_loaded", None) != img
+                        or not self.situation_image_view.is_valid()):
+                    self.situation_image_view.set_source(img)
+                    self._situation_img_loaded = img
+                if self.situation_image_view.is_valid():
+                    self.display_stack.setCurrentWidget(self.situation_display)
+                    self.situation_text_view.setText(
+                        "" if sub in ("", "(无)", "(情景)") else sub)
+                    self.sub_label.setText("")
+                    return
         if "观看视频" in main or "模仿朗读" in main:
             self.display_stack.setCurrentWidget(self.video_container)
         else:
             self.display_stack.setCurrentWidget(self.text_display)
             self.text_display.setPlainText(sub if sub else main)
 
-    # ---------- 视频控制（VLC 嵌入 Qt 的 video_frame，禁用点击输入）----------
+    # ---------- 视频控制（mpv 嵌入 Qt 的 video_frame）----------
     def _make_media(self, path_or_mrl):
-        """创建 VLC media，并在**媒体级**关闭硬件解码。
+        """创建 mpv 媒体对象（对应原 vlc.Media）。
 
-        ⚠️ 必须加在 media 上：`vlc.Instance(["--avcodec-hw=none"])` 对 VLC 3.0 的 D3D11VA
-        硬解**实测无效**（日志里仍出现 "Using D3D11VA ... for hardware decoding"），
-        只有 media 级选项 `:avcodec-hw=none` 才真正禁用。
-        启用硬解时，停止/解绑嵌入窗口会持续刷
-        `h264 get_buffer() failed / thread_get_buffer() failed`，
-        并且 D3D11 硬解与 Qt 的 D3D 设备争用，是「播放/切页未响应」的已知诱因。
+        硬解已在 mpv 实例参数里全局关闭（`hwdec=no`，见 _MpvPlayer._ensure），
+        所以这里不需要再逐媒体加 `:avcodec-hw=none`；保留 add_option 的调用是为了
+        兼容既有写法（mpv 侧为空实现）。
         """
-        m = self.vlc_instance.media_new(path_or_mrl)
+        m = self.player_backend.media_new(path_or_mrl)
         try:
             m.add_option(":avcodec-hw=none")
         except Exception:
             pass
         return m
 
-    def _start_vlc_playback(self, media, silent=False, show_window=True):
-        """统一播放：把 VLC 视频嵌入到 Qt 的 video_frame 控件里（set_hwnd）。
-        show_window=True 时切换到视频区显示；False 时只播声音，停留在文本区。
-        播放后通过 _disable_vlc_input 禁用 VLC 视频子窗口的鼠标/键盘输入，
-        这是修复"点击视频导致主线程卡死/未响应"的关键。"""
+    def _start_playback(self, media, silent=False, show_window=True):
+        """统一播放入口（原 _start_vlc_playback，已随 VLC 一并改名）。
+
+        show_window=True 时切换到视频区显示；False 时只播声音、停留在文本区。
+        真正的动作都在 `_mpv_sync_apply()`：主线程同步完成「停旧 → 绑窗口 → 装新 → 起播」。
+        mpv 的输入接管已在实例参数里关闭（input_default_bindings/input_vo_keyboard），
+        所以不再需要任何"禁用视频子窗口输入"的 Win32 操作。"""
         if self._teardown_done:
             return
-        # ⚠️ 全程"媒体级"重活（停旧媒体 → set_media → play → 建 vout）都丢到**后台线程**，
-        # 主线程只做极快的 set_hwnd / setCurrentWidget / 调度定时器，绝不被 VLC 阻塞。
-        # 世代号：本次播放唯一标识；任何更新的播放/停止都会让它失效，杜绝过期动作踩踏新播放。
-        self._vlc_gen = getattr(self, "_vlc_gen", 0) + 1
-        my_gen = self._vlc_gen
-        if show_window and self.display_stack.currentWidget() != self.video_container:
-            self.display_stack.setCurrentWidget(self.video_container)
-        # 始终把 VLC 绑定到 video_frame —— 即使该控件当前被隐藏（如 Part A「听录音」：
-        # 只想要声音、停留在文本区，video_frame 所在的 video_container 未显示）。
-        # 只要 VLC 手里有一个嵌入窗口可画，它就**绝不会**另开独立的
-        # 「VLC (Direct3D11 output)」窗口；此时画面被画进隐藏控件里，肉眼看不见。
-        # （此前用 isVisible() 判断，隐藏时不绑定 → 一旦 _stop_video 解绑过，就会冒出独立窗口。）
-        #
-        # ⚠️ 但只在**句柄真的变了**时才 set_hwnd（2026-09-26）：
-        # 每次播放都重复 set_hwnd 会让 VLC 销毁并重建 vout（实测一次播放建 2~3 个 vout，
-        # 每个都要新建 D3D11 设备 + surface 池），vout 越多 stop() 收尾越慢（实测最高 1273ms）。
-        # 句柄没变时跳过，VLC 会复用现有 vout（日志里表现为 "reusing provided vout"）。
-        # `_vlc_bound_hwnd` 记的是 **VLC 实际绑着的**句柄，与 `_vlc_parent_hwnd`（仅用于
-        # 枚举子窗口、stop 后置 None）分开记：stop 后 VLC 仍然绑着同一个 hwnd，不能误判成"需要重绑"。
-        try:
-            hwnd = int(self.video_frame.winId())
-            # 简单验证句柄是否有效（非零且窗口存在）
-            if sys.platform == "win32" and hwnd:
-                if ctypes.windll.user32.IsWindow(hwnd):
-                    self._vlc_parent_hwnd = hwnd
-                    if hwnd != getattr(self, "_vlc_bound_hwnd", None):
-                        self.player.set_hwnd(hwnd)
-                        self._vlc_bound_hwnd = hwnd
-                else:
-                    self._vlc_parent_hwnd = None
-            else:
-                self._vlc_parent_hwnd = hwnd if hwnd else None
-        except Exception:
-            self._vlc_parent_hwnd = None
-        vol = 0 if silent else 100
-        # 所有"重"动作统一一个后台线程**顺序**执行：先停干净旧媒体 → 装新媒体 → play（建 vout）。
-        # 旧写法是"停"和"播"分属两个线程，stop 线程的 set_media(None) 会撞掉新播放（双解码器/静音失效）；
-        # 合进一个 worker 后顺序有保证，且用 my_gen 防止更新的播放/停止接管后还残留动作。
-        def _run():
-            try:
-                if my_gen != self._vlc_gen:
-                    return  # 已有更新的播放/停止接管，放弃本次
-                # 1) 若还在播旧媒体，先停干净（线程内 stop，主线程不死锁；同 _stop_video 思路）
-                try:
-                    if self.player.get_state() in (vlc.State.Playing, vlc.State.Paused):
-                        self.player.audio_set_volume(0)
-                        self.player.stop()
-                        self.player.set_media(None)
-                except Exception:
-                    pass
-                if my_gen != self._vlc_gen:
-                    return
-                # 2) 装新媒体并起播（play 触发 vout 创建，在后台线程不卡 GUI）
-                self.player.set_media(media)
-                self.player.play()
-                try:
-                    self.player.audio_set_volume(vol)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        threading.Thread(target=_run, daemon=True).start()
-        # play() 之后立刻设音量会被 VLC 起播流程覆盖，延后 80ms 再设一次；
-        # 另加 600ms 兜底，确保后台线程起播较晚时音量（尤其 silent 静音）仍生效。
-        QTimer.singleShot(80, lambda v=vol: self._delayed_set_volume(v))
-        QTimer.singleShot(600, lambda v=vol: self._delayed_set_volume(v))
-        # VLC 在 play() 之后才创建视频子窗口，稍后禁用其输入（输入禁用也在后台线程，见 _disable_vlc_input）
-        QTimer.singleShot(150, self._disable_vlc_input)
+        self._mpv_sync_apply(media, 0 if silent else 100, show_window)
 
     def _delayed_set_volume(self, vol):
-        """播放后延迟设音量（teardown 守卫）。
-
-        play() 之后立刻设音量会被 VLC 起播流程覆盖，所以延后 80ms 再设一次。"""
+        """播放后延迟再设一次音量（teardown 守卫），防止被 mpv 起播流程覆盖。"""
         if self._teardown_done:
             return
         try:
@@ -5096,157 +10709,92 @@ class PracticePage(QWidget):
         except Exception:
             pass
 
-    def _disable_vlc_input(self):
-        """安排一次「禁用 VLC 视频子窗口输入」——**真正的活放在后台线程**。
-
-        ⚠️ 真正的活必须放后台线程：**不要搬回主线程**。
-        它对 VLC 的视频子窗口调 `SetWindowLongW`，而那个窗口属于 VLC 的 **vout 线程**；
-        跨线程 `SetWindowLongW` 内部是同步 `SendMessage`，必须等 vout 线程处理完消息才返回。
-        1080p 视频起播时 VLC 会连建 2~3 次 vout（每次都要新建 D3D11 设备 + 分配 surface 池），
-        vout 线程此时忙 → 主线程会死等 → 窗口「未响应」。
-        放到 daemon 线程后，最坏情况只是这个后台线程卡住，界面完全不受影响。
-        （注：2026-09-19 那次「返回主页未响应」的元凶不是它，是 `_stop_video` 里的
-        `stop()`，已单独修；这里的线程化是同类风险的预防，一并保留。）
-        """
-        if self._teardown_done:
-            return
-        if sys.platform != "win32" or not self._vlc_parent_hwnd:
-            return
-        parent = self._vlc_parent_hwnd
-        # 已有一次在处理中就不再起新线程（也顺带防止后台线程堆积）
-        if getattr(self, "_vlc_input_busy", False):
-            return
-        self._vlc_input_busy = True
-
-        def _run():
-            try:
-                self._disable_vlc_input_worker(parent)
-            except Exception:
-                pass
-            finally:
-                self._vlc_input_busy = False
-
-        threading.Thread(target=_run, daemon=True).start()
-
-    def _disable_vlc_input_worker(self, parent_hwnd):
-        """后台线程：给 VLC 的视频子窗口加 WS_DISABLED，让"点击视频"无效。"""
-        # 再次验证父窗口句柄是否仍然有效（阶段切换后可能已销毁）
-        try:
-            if not ctypes.windll.user32.IsWindow(parent_hwnd):
-                return
-        except Exception:
-            return
-        try:
-            user32 = ctypes.windll.user32
-            GWL_STYLE = -16
-            WS_DISABLED = 0x08000000
-            cls_buf = ctypes.create_unicode_buffer(128)
-            results = []
-            EnumChildProc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-
-            @EnumChildProc
-            def enum_child(hwnd, lparam):
-                user32.GetClassNameW(hwnd, cls_buf, 128)
-                name = cls_buf.value
-                if name and name.startswith("VLC"):  # VLC video output / VLC video main ...
-                    results.append(hwnd)
-                return 1
-
-            user32.EnumChildWindows(parent_hwnd, enum_child, 0)
-            for hwnd in results:
-                style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-                if not (style & WS_DISABLED):
-                    user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_DISABLED)
-        except Exception:
-            pass
-
     def _play_video_full(self):
         media = self._make_media(self.pkg.partA_video_path)
-        self._start_vlc_playback(media, silent=False, show_window=True)
+        self._start_playback(media, silent=False, show_window=True)
 
     def _play_video_audio_only(self):
         media = self._make_media(self.pkg.partA_video_path)
-        self._start_vlc_playback(media, silent=False, show_window=False)
+        self._start_playback(media, silent=False, show_window=False)
         self.display_stack.setCurrentWidget(self.text_display)
 
     def _play_video_silent(self):
         media = self._make_media(self.pkg.partA_video_path)
-        self._start_vlc_playback(media, silent=True, show_window=True)
+        self._start_playback(media, silent=True, show_window=True)
 
-    def _stop_video(self):
-        """停止 VLC 播放（返回主页 / 上一步 / 跳过 都会走这里）。
-
-        ⚠️ 一、`set_hwnd(0)` 绝对不要调（2026-09-19 实测推翻旧铁律）
-          旧注释说"先 set_hwnd(0) 解绑再 stop()"，实测是错的：Windows 上 `set_hwnd(0)`
-          **并不会解绑**，VLC 把 0 当成 HWND 0（桌面），于是**销毁并重建整个 vout**
-          （D3D11 设备 + surface 池）。实测 stop() 耗时：调 set_hwnd(0) 1552ms vs 不调 486ms。
-
-        ⚠️ 二、`stop()` 绝不能在 GUI（主）线程调用（2026-09-19 11:12 抓栈实锤）
-          抓到的主线程栈：
-              _request_back → request_exit → _teardown_exam → _stop_video
-                → self.player.stop() → libvlc_media_player_stop   ← 卡死在这里
-          原因：VLC 的 vout 线程会用**同步 SendMessage** 给嵌入窗口（video_frame，属于
-          GUI 线程）发消息；而 GUI 线程正堵在 stop() 里等 vout 收尾 → 互相等待 = 死锁。
-          1080p 起播时 VLC 会连建 2~3 次 vout（每次新建 D3D11 设备 + surface 池），
-          vout 线程忙 → 这个窗口非常宽 → 「返回主页未响应」必现。
-          （之前实测 stop() 只要 33ms 是假象：那是在 vout 已经稳定时测的。）
-          → 所以 stop 放在后台线程；主线程只等 50ms，超时就放弃等待继续跑。
-        """
-        # 世代号：若这轮停止还没执行完就已经开始了新的播放，就放弃这次停止，
-        # 否则后台线程会把新播放给停掉。
-        self._vlc_gen = getattr(self, "_vlc_gen", 0) + 1
-        gen = self._vlc_gen
-        # 「飞行中的停止」计数：主线程只等 50ms，所以起播前要靠它判断
-        # "已经有一个停止在跑了，不用再叠加一次"（两个 stop 并发会互相踩）。
-        self._vlc_stop_pending = getattr(self, "_vlc_stop_pending", 0) + 1
-        done = threading.Event()
-
-        def _stop_work():
-            t0 = time.time()
+    # ---------- mpv 快路径：主线程同步完成「停旧 → 装新 → 起播」 ----------
+    # ⚠️ 为什么 mpv 不走后台线程（这是本后端的关键设计）
+    #   VLC 那套「停在一个线程、装媒体在另一个线程、主线程只等 50ms」是为了绕开
+    #   libvlc 的阻塞/死锁；而 libmpv 的 loadfile / stop 都是**异步命令**，
+    #   实测主线程耗时 0.1~1ms —— 再套线程反而出事：
+    #   实测把 app 原来的双线程编排用于 mpv（一个线程 stop、另一个线程 loadfile）
+    #   在「视频 → 音频」切换时会偶发原生崩溃 0xC0000005；
+    #   改为主线程同步后连跑压测 0 崩溃（主线程最大间隔 74.9ms，>100ms 次数 0）。
+    #   所以 mpv 后端统一走同步快路径。
+    def _mpv_sync_apply(self, media=None, volume=100, show_window=None):
+        """（mpv 专用，主线程）停旧 → 绑窗口 → 装新媒体 → 起播。media=None 即只停。"""
+        if self._teardown_done:
+            return
+        p = self.player
+        if show_window and self.display_stack.currentWidget() is not self.video_container:
+            self.display_stack.setCurrentWidget(self.video_container)
+        # 始终绑定 video_frame（即使该控件当前被隐藏）：mpv 手里有嵌入句柄，就绝不会另开独立窗口
+        try:
+            hwnd = int(self.video_frame.winId())
+            if hwnd:
+                p.set_hwnd(hwnd)
+        except Exception:
+            pass
+        try:
+            if p.get_state() in (MPVC.PLAYING, MPVC.PAUSED):
+                p.audio_set_volume(0)
+                p.stop()
+                p.set_media(None)
+        except Exception:
+            pass
+        if media is None:
             try:
-                # 先静音，避免"点了返回还在响"（也让放弃等待时至少不出声）
-                try:
-                    self.player.audio_set_volume(0)
-                except Exception:
-                    pass
-                try:
-                    self.player.set_pause(1)
-                except Exception:
-                    pass
-                if gen != self._vlc_gen:
-                    return                     # 已有新播放接管，别动
-                self.player.stop()             # stop() 自己会销毁 vout / 视频子窗口
-                if gen != self._vlc_gen:
-                    return
-                try:
-                    self.player.set_media(None)   # 防旧媒体 EndReached 切页后误触发
-                except Exception:
-                    pass
-                try:
-                    self.player.audio_set_volume(100)
-                except Exception:
-                    pass
+                p.audio_set_volume(100)
             except Exception:
                 pass
-            finally:
-                # 只在这里打耗时：主线程已经不等它了，慢也只是后台慢，界面不受影响
-                spent = 1000 * (time.time() - t0)
-                if spent > 300:
-                    print(f"[VLC] ⚠️ 后台 stop 耗时 {spent:.0f}ms（主线程不等它）")
-                self._vlc_stop_pending -= 1
-                if self._vlc_stop_pending < 0:
-                    self._vlc_stop_pending = 0
-                done.set()
+            return
+        try:
+            p.set_media(media)
+            p.play()
+            p.audio_set_volume(volume)
+        except Exception as e:
+            print(f"[MPV] 起播失败: {e}")
+        # 起播后再补设一次音量（防被 mpv 起播流程覆盖）
+        QTimer.singleShot(80, lambda v=volume: self._delayed_set_volume(v))
 
-        threading.Thread(target=_stop_work, daemon=True).start()
-        # 只等 50ms（约 3 帧），几乎不会被感知：
-        #   · 正常停止几十毫秒就完成，行为与同步版一致；
-        #   · 一旦 VLC 卡住（1080p + 核显，vout 收尾实测可达 400ms 以上）立刻放弃等待，GUI 继续跑。
-        # 这是修复「返回主页未响应」的关键：**主线程绝不能等到 libvlc 返回**。
-        done.wait(0.05)
+    def _stop_video(self):
+        """停止播放（返回主页 / 上一步 / 跳过 都会走这里）。
 
-        # VLC 子窗口已销毁（或即将销毁），后续不要再拿旧 hwnd 去枚举
-        self._vlc_parent_hwnd = None
+        实际动作在 `_mpv_sync_apply(None)`：主线程同步「静音 → stop → 卸掉媒体 → 恢复音量」。
+
+        ⚠️ 历史教训（保留以便将来别走回头路）：
+          · mpv 的 stop 是**异步命令**，0.1~1ms 返回，主线程直接调用即可；
+          · 曾经为 VLC 准备的「后台线程 stop + 主线程 done.wait(0.05)」在 mpv 上**有害** ——
+            高频点击时 12 次 50ms 等待会把主线程累计拖到 410ms；
+          · 更不能套用 VLC 那套「一个线程 stop、另一个线程 loadfile」的双线程编排，
+            在「视频→音频」切换时会偶发原生崩溃 0xC0000005。
+        """
+        self._mpv_sync_apply(None)
+
+    def release_player(self):
+        """程序退出时释放播放后端。
+
+        ⚠️ mpv 收尾规矩（实测）：terminate() 之后**必须**把引用置 None —— 保留引用会让
+        进程卡在退出阶段不结束；另外不要用 mpv 的 loop-file（会导致卡住/段错误）。
+        """
+        try:
+            self.player.release()
+        except Exception:
+            pass
+        try:
+            _shutdown_mpv()
+        except Exception:
+            pass
 
     def _show_text(self, text):
         self.text_display.setPlainText(text)
@@ -5256,6 +10804,12 @@ class PracticePage(QWidget):
     def _start_recording(self):
         self._audio_frames = []
         self._is_recording = True
+        # ❗分母不能在这里算：全项目所有 _start_recording() 都写在 _set_timer() 之前，
+        #   此刻 self._phase_end_time 还是【上一阶段】的旧值（例如上一段 20s 的电脑回答），
+        #   用它当分母会让本条进度条一起手就停在中间（10s 题看着像从 50% 开始）。
+        #   这里先清零，交给紧随其后的 _set_timer() 用真实秒数填。
+        self._rec_total = 0.0
+        self._set_recording_foot(True)   # 底部按钮栏 → 倒计时进度条 + 结束录音（带过渡动画）
         self._update_skip_label()  # 录音开始：跳过按钮变为「结束录音」
         self._update_nav_buttons()  # 刷新可用态：录音中跳过按钮=结束录音，需可点
         def callback(indata, frames, time_info, status):
@@ -5263,24 +10817,23 @@ class PracticePage(QWidget):
                 self._audio_frames.append(indata.copy())
         self._stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16', callback=callback)
         self._stream.start()
-        if self.display_stack.currentWidget() == self.video_container:
-            self.recording_overlay.move((self.video_container.width() - 200) // 2, 20)
-            self.recording_overlay.show()
-        else:
+        if self.display_stack.currentWidget() != self.video_container:
             self.display_stack.setCurrentWidget(self.text_display)
-            self.sub_label.setText("🔴 录音中...")
+            self.sub_label.setText("● 录音中…")
+            self.sub_label.setStyleSheet("color:#C0392B; background:transparent;")
 
     def _stop_recording(self):
         self._is_recording = False
+        self._set_recording_foot(False)  # 底部栏淡出进度条、淡入普通按钮栏
         self._update_skip_label()  # 录音结束：按钮恢复为「跳过」
         self._update_nav_buttons()  # 刷新可用态
         if self._stream:
             self._stream.stop()
             self._stream.close()
             self._stream = None
-        self.recording_overlay.hide()
         if self.display_stack.currentWidget() == self.text_display:
             self.sub_label.setText("")
+            self.sub_label.setStyleSheet(f"color:{D_SUB}; background:transparent;")
 
     def stop_recording(self):
         # 公开的停止入口（用于中途退出收尾），统一复用 _stop_recording 的实现
@@ -5319,16 +10872,16 @@ class PracticePage(QWidget):
         # 考试正常完成，清理进度文件
         self._clear_progress()
         if self.mode == "exam":
-            QMessageBox.information(self, "模考完成", "模考结束，即将进行离线批改。")
+            FluentMessageDialog.information(self, "模考完成", "模考结束，即将进行离线批改。")
         else:
-            QMessageBox.information(self, self._mode_text() + "完成",
+            FluentMessageDialog.information(self, self._mode_text() + "完成",
                                    self._mode_text() + "结束，即将进行离线批改。")
         self.run_evaluation()
 
     def run_evaluation(self):
         vosk_model = load_vosk_model()
         if not vosk_model:
-            QMessageBox.warning(self, "批改", "Vosk 模型不可用，录音已保存，稍后可重新批改。")
+            FluentMessageDialog.warning(self, "批改", "Vosk 模型不可用，录音已保存，稍后可重新批改。")
             self._save_history()
             return
         recs = {
@@ -5361,12 +10914,15 @@ class PracticePage(QWidget):
             if 'C' not in self.selected_parts:
                 ev.pop('partC', None)
         self._save_history()
-        QMessageBox.information(self, "批改完成", "练习记录与参考批改已保存至历史记录。")
+        FluentMessageDialog.information(self, "批改完成", "练习记录与参考批改已保存至历史记录。")
 
     def _save_history(self):
         os.makedirs(HISTORY_DIR, exist_ok=True)
         history = {
             "package": self.pkg.meta.get("name", ""),
+            # 原包路径：详情页「原文回放」在 temp_dir 已失效（重启程序）后，
+            # 靠它懒解压重新定位包内媒体（找不到时回放行会提示）
+            "package_file": str(self.pkg.meta.get("package_file") or ""),
             "mode": self.mode,
             "parts": sorted(self.selected_parts) if self.mode == "special" else ["A", "B", "C"],
             "timestamp": self.session.timestamp.isoformat(),
@@ -5576,6 +11132,23 @@ class _FadeTextButton(QWidget):
         p.end()
 
 
+def _natural_sort_key(text):
+    """自然排序键：标题里的数字段按【数值】比较（「套题3」排在「套题27」前），而非字典序。
+
+    做法：把标题按「连续数字」切成交替的 文本/数字 段（奇数为数字段），数字段转 int
+    参与比较、文本段转小写。返回 (flag, num, low_text) 三元组列表，flag 保证文本段与
+    数字段不会跨类型比较崩溃（同一字符串内文本/数字严格交替且以文本开头）。
+    """
+    parts = re.split(r'([0-9]+)', str(text or ""))
+    key = []
+    for i, seg in enumerate(parts):
+        if i % 2 == 1:          # 数字段（re.split 捕获组落在奇数位）
+            key.append((1, int(seg), ""))
+        else:                   # 文本段
+            key.append((0, 0, seg.lower()))
+    return key
+
+
 class QuestionBankPage(QWidget):
     """题目库页：拉取 WakuDemo 创意工坊共享题目包列表，点击即可下载并导入本地练习。
 
@@ -5610,6 +11183,7 @@ class QuestionBankPage(QWidget):
         self._page = 0            # 已加载到第几页
         self._total = 0           # 接口报告的总条数
         self._more_btn = None     # 「加载更多」按钮
+        self.sort_by_title = False  # 题库列表是否按标题排序（操作条切换）
 
         root = QVBoxLayout(self)
         root.setContentsMargins(32, 24, 32, 20)
@@ -5657,6 +11231,16 @@ class QuestionBankPage(QWidget):
         self.status_lbl.setStyleSheet(f"color:{self.TEXT_SUB}; background:transparent;")
         bar.addWidget(self.status_lbl)
         bar.addStretch(1)
+        # 按标题排序开关：默认按接口顺序，点击后按标题升序重排（再点恢复）
+        self.sort_btn = QPushButton("按标题排序")
+        self.sort_btn.setCursor(Qt.PointingHandCursor)
+        _bind_font(self.sort_btn, 13)
+        self.sort_btn.setStyleSheet(
+            f"QPushButton {{ background:{self.CARD_BG}; border:1px solid {self.CARD_BD};"
+            f" border-radius:8px; padding:8px 16px; color:{self.ACCENT_DEEP}; }}"
+            f"QPushButton:hover {{ background:{self.ACCENT_SOFT}; }}")
+        self.sort_btn.clicked.connect(self._toggle_sort)
+        bar.addWidget(self.sort_btn)
         root.addLayout(bar)
 
         # ── QQ 群提示横幅 ──
@@ -5792,26 +11376,46 @@ class QuestionBankPage(QWidget):
             self._items = list(items)
         self._render_items()
 
+    def _toggle_sort(self):
+        """切换「按标题排序」：开→按标题升序重排，关→恢复接口原始顺序。"""
+        self.sort_by_title = not self.sort_by_title
+        if self.sort_by_title:
+            self.sort_btn.setText("取消标题排序")
+            self.sort_btn.setStyleSheet(
+                f"QPushButton {{ background:{self.ACCENT_DEEP}; border:none;"
+                f" border-radius:8px; padding:8px 16px; color:#FFFFFF; }}"
+                f"QPushButton:hover {{ background:#0b8bc9; }}")
+        else:
+            self.sort_btn.setText("按标题排序")
+            self.sort_btn.setStyleSheet(
+                f"QPushButton {{ background:{self.CARD_BG}; border:1px solid {self.CARD_BD};"
+                f" border-radius:8px; padding:8px 16px; color:{self.ACCENT_DEEP}; }}"
+                f"QPushButton:hover {{ background:{self.ACCENT_SOFT}; }}")
+        self._render_items()
+
     def _render_items(self):
         """按 self._items 重建整张列表，并**重新检测**每条的本地下载状态。
 
         每次进入题库页 / 刷新都会走到这里：卡片按钮由「下载并导入」变为「已下载」，
         退出练习再回来状态即可自动更新（不联网，纯本地文件检测）。
+        开启「按标题排序」时，仅渲染顺序按标题升序排列（不动 self._items 原始数据）。
         """
         self._clear_list()
         self._remove_more_btn()
-        if not self._items:
+        items = sorted(self._items, key=lambda it: _natural_sort_key(it.get("title"))) \
+            if self.sort_by_title else self._items
+        if not items:
             self.status_lbl.setText("题库暂无可下载题目（需联网且审核通过后才会出现在此）")
             self._add_empty_hint()
             return
         # 每条只检测一次（避免重复算 sha256），结果同时用于按钮态与统计
-        checks = [self._check_local(it) for it in self._items]
-        for it, (state, _p) in zip(self._items, checks):
+        checks = [self._check_local(it) for it in items]
+        for it, (state, _p) in zip(items, checks):
             self._add_card(it, state)
         done = sum(1 for s, _ in checks if s == "downloaded")
         extra = f" · 已下载 {done} 个" if done else ""
         self.status_lbl.setText(
-            f"共 {self._total} 个题目包（已显示 {len(self._items)} 个{extra}）")
+            f"共 {self._total} 个题目包（已显示 {len(items)} 个{extra}）")
         if len(self._items) < self._total:
             self._add_more_btn(self._total - len(self._items))
 
@@ -5820,7 +11424,7 @@ class QuestionBankPage(QWidget):
         self.status_lbl.setText("")
         if append:
             # 已加载的卡片保留，只提示这次翻页失败
-            QMessageBox.warning(self, "加载失败", f"加载更多失败：\n{msg}")
+            FluentMessageDialog.warning(self, "加载失败", f"加载更多失败：\n{msg}")
         else:
             self._add_error_hint(msg)
 
@@ -5962,7 +11566,8 @@ class QuestionBankPage(QWidget):
                 f"QPushButton {{ background:{self.ACCENT_DEEP}; border:none; border-radius:8px;"
                 f" padding:9px 16px; color:#FFFFFF; }}"
                 f"QPushButton:hover {{ background:#0b8bc9; }}"
-                f"QPushButton:disabled {{ background:#BFD8E6; }}")
+                f"QPushButton:disabled {{ background:#F2F4F7; border:1px solid #E3E8ED;"
+                f" color:#9BA7B4; }}")
             btn.clicked.connect(lambda _=False, it=item: self.download_and_import(it))
             row.addWidget(btn)
         self.list_lay.insertWidget(self.list_lay.count() - 1, card)
@@ -6053,18 +11658,37 @@ class QuestionBankPage(QWidget):
             self.main.current_package = SoloPackage()
             self.main.current_package.from_dict(data, base_dir=base_dir)
             self.main.current_package.meta['temp_dir'] = temp_dir
+            self.main.current_package.meta["package_file"] = os.path.abspath(path)
             self.main.practice_page.pkg = self.main.current_package
-            self.main.practice_page.set_mode("practice", None)
+            # 导入成功后弹出模式选择（练习 / 专项 / 模考，单选），对齐首页三块磁贴语义
+            mode_dlg = BankModeDialog(self.main.current_package, self)
+            if mode_dlg.exec_() != QDialog.Accepted:
+                self.status_lbl.setText("")
+                return
+            mode = mode_dlg.selected_mode
+            parts = None
+            if mode == "special":
+                # 专项训练：先让用户选篇目，再按选定篇目裁剪题目包数据
+                sp_dlg = SpecialPartsDialog(self.main.current_package, self)
+                if sp_dlg.exec_() != QDialog.Accepted:
+                    self.status_lbl.setText("")
+                    return
+                parts = sp_dlg.selected_parts()
+                if not parts:
+                    self.status_lbl.setText("")
+                    return
+                self.main.current_package.keep_only_parts(parts)
+            self.main.practice_page.set_mode(mode, parts)
             self.main.go_to(self.main.practice_page)
             self.main.practice_page._check_and_prompt_progress()
             self.status_lbl.setText("")
         except Exception as e:
-            QMessageBox.critical(self, "导入失败",
+            FluentMessageDialog.critical(self, "导入失败",
                                  f"题目包「{item.get('title') or ''}」导入失败：\n{str(e)}")
             self.status_lbl.setText("")
 
     def _on_download_error(self, msg, item):
-        QMessageBox.critical(self, "下载失败",
+        FluentMessageDialog.critical(self, "下载失败",
                              f"题目包「{item.get('title') or ''}」下载失败：\n{msg}")
         self.status_lbl.setText("")
         self._render_items()  # 重建卡片，按钮复位（保留已加载的分页）
@@ -6162,14 +11786,25 @@ class HistoryPage(QWidget):
         root.setContentsMargins(28, 22, 28, 18)
         root.setSpacing(12)
 
-        # ── 标题 ──
+        # ── 标题 ──（右侧挂「模型就绪」小条：重批要用到 Vosk/BGE，只在这一页露脸）
         title = QLabel("练习历史记录")
         _bind_font(title, 20, medium=True)
         title.setStyleSheet(f"color:{D_TEXT}; background:transparent;")
         sub = QLabel("双击查看详情 · 选中后可重新批改或删除")
-        _bind_font(sub, 12)
+        _bind_font(sub, 13)
         sub.setStyleSheet(f"color:{D_SUB}; background:transparent;")
-        root.addWidget(title)
+        self.model_chip = None
+        _head = QHBoxLayout()
+        _head.setContentsMargins(0, 0, 0, 0)
+        _head.setSpacing(10)
+        _head.addWidget(title, 0, Qt.AlignVCenter)
+        _head.addStretch(1)
+        try:
+            self.model_chip = _ModelStatusChip(self, main_window, floating=False)
+            _head.addWidget(self.model_chip, 0, Qt.AlignVCenter)
+        except Exception as _e:
+            print(f"[MODEL] 历史页模型状态条创建失败：{_e}")
+        root.addLayout(_head)
         root.addWidget(sub)
 
         # ── 白卡 + 三列结构化列表（标题 | 分类 | 时间）──
@@ -6179,7 +11814,7 @@ class HistoryPage(QWidget):
             f"#hsCard {{ background:{D_CARD}; border:1px solid {D_BD};"
             f" border-radius:14px; }}")
         cv = QVBoxLayout(card)
-        cv.setContentsMargins(4, 2, 4, 4)
+        cv.setContentsMargins(4, 6, 4, 6)
         cv.setSpacing(0)
 
         self.list_widget = QTreeWidget()
@@ -6215,8 +11850,13 @@ class HistoryPage(QWidget):
         hh.resizeSection(2, 132)    # 分类
         hh.resizeSection(3, 178)    # 时间
         hh.setMinimumSectionSize(56)
+        # 表头文字与「标题」列保持一致**全部靠左**（2026-10-17 用户反馈：总分/分类两列
+        # 原来是右对齐/默认样式，跟标题列不一致很别扭）。
+        # 只有「时间」列保持右对齐：时间戳等长，右对齐更容易纵向对齐比较。
         self.list_widget.headerItem().setTextAlignment(
-            1, Qt.AlignRight | Qt.AlignVCenter)   # 总分
+            1, Qt.AlignLeft | Qt.AlignVCenter)    # 总分
+        self.list_widget.headerItem().setTextAlignment(
+            2, Qt.AlignLeft | Qt.AlignVCenter)    # 分类
         self.list_widget.headerItem().setTextAlignment(
             3, Qt.AlignRight | Qt.AlignVCenter)   # 时间
 
@@ -6227,14 +11867,16 @@ class HistoryPage(QWidget):
         #   留 26px 后文字右边缘 (~805) 与箭头 (~816) 之间隔开约 11px。
         self.list_widget.setStyleSheet(f"""
             #hsTree {{ background:transparent; border:none; outline:none; }}
-            #hsTree::item {{ height:44px; padding-left:8px; border:none; }}
-            #hsTree::item:hover {{ background:#F2F8FD; }}
-            #hsTree::item:selected {{ background:#E3F2FD; color:{D_TEXT}; }}
+            #hsTree::item {{ height:46px; padding-left:12px; border:none;
+                             border-bottom:1px solid #F1F5F8; }}
+            #hsTree::item:hover {{ background:#F4FAFE; }}
+            #hsTree::item:selected {{ background:#DDEFFB; color:{D_TEXT};
+                                      border-bottom:1px solid #BFE1F5; }}
             QHeaderView::section {{
-                background:transparent; border:none;
-                border-bottom:1px solid {D_LINE};
-                border-right:1px solid {D_DIV};
-                padding:6px 26px 6px 8px; font-size:12px; color:{D_SUB};
+                background:#F7FAFC; border:none;
+                border-bottom:1px solid #D8E6F0;
+                border-right:1px solid {D_LINE};
+                padding:8px 26px 8px 12px; font-size:12px; color:{D_SUB};
             }}
             QHeaderView::section:last {{ border-right:none; }}
         """)
@@ -6245,21 +11887,25 @@ class HistoryPage(QWidget):
         btns = QHBoxLayout()
         btns.setSpacing(10)
 
-        def _btn(text, slot, danger=False):
+        def _btn(text, slot, danger=False, primary=False):
             b = QPushButton(text)
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedHeight(40)
-            _bind_font(b, 13)
-            fg, bd, hv = (("#c0392b", "#F0D5D5", "#FDECEC") if danger
-                          else (D_SUB, D_BD, D_LINE))
+            _bind_font(b, 13, medium=primary)
+            if primary:
+                fg, bd, hv, bg = D_ACCENT_DEEP, "#9FD4F2", "#D3ECFB", D_ACCENT_SOFT
+            elif danger:
+                fg, bd, hv, bg = "#c0392b", "#F0D5D5", "#FDECEC", D_CARD
+            else:
+                fg, bd, hv, bg = D_SUB, D_BD, D_LINE, D_CARD
             b.setStyleSheet(
-                f"QPushButton {{ background:{D_CARD}; border:1px solid {bd};"
+                f"QPushButton {{ background:{bg}; border:1px solid {bd};"
                 f" border-radius:10px; padding:0 22px; color:{fg}; }}"
                 f"QPushButton:hover {{ background:{hv}; }}")
             b.clicked.connect(slot)
             return b
 
-        btns.addWidget(_btn("重新批改选中记录", self.reevaluate_selected))
+        btns.addWidget(_btn("重新批改选中记录", self.reevaluate_selected, primary=True))
         btns.addWidget(_btn("删除选中记录", self.delete_selected, danger=True))
         btns.addStretch(1)
         btns.addWidget(_btn("返回主页",
@@ -6288,7 +11934,8 @@ class HistoryPage(QWidget):
                     parts = data.get('parts') or []
                     if parts:
                         label += f"·{''.join(parts)}"
-                ts = str(data.get('timestamp', ''))
+                # 「时间」列 = 最近批改时间（重批过用 graded_at），从未重批则回退练习时间 timestamp
+                ts = str(data.get('graded_at') or data.get('timestamp', ''))
                 ts_clean = ts.split('.')[0].replace('T', ' ') if ts else ''
 
                 # 总分列（标题与分类之间）：与详情页同一算法；无评分显示「—」
@@ -6305,7 +11952,7 @@ class HistoryPage(QWidget):
                 it = _HistRow([str(data.get('package', '?')), score_txt, label, ts_clean])
                 it.setData(0, Qt.UserRole, str(f))
                 it.setData(1, _HistRow.SCORE_ROLE, score_key)   # 供「总分」列数值排序
-                it.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+                it.setTextAlignment(1, Qt.AlignLeft | Qt.AlignVCenter)
                 it.setForeground(1, QBrush(QColor(score_color)))
                 it.setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
                 it.setForeground(3, QBrush(QColor(D_SUB)))
@@ -6350,24 +11997,24 @@ class HistoryPage(QWidget):
     def delete_selected(self):
         current_item = self.list_widget.currentItem()
         if not current_item:
-            QMessageBox.information(self, "提示", "请先选择一条记录")
+            FluentMessageDialog.information(self, "提示", "请先选择一条记录")
             return
         path = current_item.data(0, Qt.UserRole)
         if not path or not os.path.exists(path):
             return
-        reply = QMessageBox.question(self, "确认删除", "确定要删除该历史记录吗？",
+        reply = FluentMessageDialog.question(self, "确认删除", "确定要删除该历史记录吗？",
                                      QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
             try:
                 os.remove(path)
                 self.load_history()
             except Exception as e:
-                QMessageBox.critical(self, "错误", f"删除失败：{str(e)}")
+                FluentMessageDialog.critical(self, "错误", f"删除失败：{str(e)}")
 
     def reevaluate_selected(self):
         current_item = self.list_widget.currentItem()
         if not current_item:
-            QMessageBox.information(self, "提示", "请先选择一条记录")
+            FluentMessageDialog.information(self, "提示", "请先选择一条记录")
             return
         path = current_item.data(0, Qt.UserRole)
         if not path or not os.path.exists(path):
@@ -6532,6 +12179,8 @@ class HistoryPage(QWidget):
         if eval_result is None:
             return
         data['evaluation'] = eval_result
+        # 记录最近批改时间：历史列表「时间」列优先显示/按它排序（原 timestamp 保持为练习时间）
+        data['graded_at'] = datetime.datetime.now().isoformat()
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False, default=str)
         cnt = sum(1 for _, _, card in checks if card.isChecked())
@@ -6667,6 +12316,26 @@ class HistoryPage(QWidget):
             box.setLayout(col)
             cols.addWidget(box, 1)
         cv.addLayout(cols)
+        # 打开录音文件夹（优先本次录音所在目录，找不到就退到 exe/py 同级的 recordings/）
+        # ❗图标走内联 SVG 单色描边，跟页面其他图标同一套；彩色 emoji 在这里很跳。
+        _rdir = _recordings_root_dir(data)
+        btn_open = QPushButton("打开录音文件夹")
+        btn_open.setCursor(Qt.PointingHandCursor)
+        btn_open.setToolTip(_rdir)
+        try:
+            btn_open.setIcon(QIcon(_svg_pixmap(D_ICON_FOLDER, D_ACCENT_DEEP, 16)))
+            btn_open.setIconSize(QSize(16, 16))
+        except Exception as _e:
+            print(f"[UI] 文件夹图标渲染失败：{_e}")
+        _bind_font(btn_open, 12)
+        btn_open.setStyleSheet(
+            f"QPushButton {{ background:transparent; border:none; color:{D_ACCENT_DEEP};"
+            f" padding:0px; text-align:left; }}"
+            f"QPushButton:hover {{ color:#0882BC; text-decoration:underline; }}"
+            f"QPushButton:pressed {{ color:#066B9B; }}"
+            f"QPushButton:disabled {{ color:{D_MUTED}; }}")
+        btn_open.clicked.connect(lambda _c=False, d=_rdir: _open_local_dir(d, self))
+        cv.addWidget(btn_open, 0, Qt.AlignLeft)
         return card
 
     def _detail_eval_card(self, data):
@@ -6793,6 +12462,61 @@ class HistoryPage(QWidget):
         cv.addLayout(cols)
         return card
 
+    def _resolve_pkg_media(self, rel, data):
+        """题目内容卡里的相对媒体名 → 实际文件路径（原文回放用）。
+
+        ① meta['temp_dir']：本次运行解压出来的目录，练习完马上看详情必然有效；
+        ② 历史记录里的 package_file（保存历史时记录的原包路径）→ 懒解压一次，
+           结果缓存在模块级 _PKG_EXTRACT_CACHE，程序退出随临时目录一起清；
+        ③ 兜底：11-14 之前的旧历史记录没存 package_file（当时的临时目录重启
+           已被清掉，无法恢复）——按包名到「题库下载」目录找同名原包再懒解压。
+        找不到返回 None（回放行会显示「找不到原题目包媒体」）。
+        """
+        if not rel:
+            return None
+        if os.path.isabs(rel):
+            return rel if os.path.isfile(rel) else None
+        meta = ((data.get('package_data') or {}).get('meta') or {})
+        td = str(meta.get('temp_dir') or '')
+        if td and os.path.isdir(td):
+            cand = os.path.join(td, rel)
+            if os.path.isfile(cand):
+                return cand
+        pf = str(data.get('package_file') or '')
+        if pf and os.path.isfile(pf):
+            found = self._find_in_extracted(pf, rel)
+            if found:
+                return found
+        # 旧记录兜底：按包名在「题库下载」里碰同名原包（题库下载的包都按题目命名）
+        name = str(meta.get('name') or data.get('package') or '').strip()
+        if name and os.path.isdir(WORKSHOP_DIR):
+            for ext in ('.solo', '.zip'):
+                cand = os.path.join(WORKSHOP_DIR, name + ext)
+                if os.path.isfile(cand):
+                    found = self._find_in_extracted(cand, rel)
+                    if found:
+                        return found
+        return None
+
+    @staticmethod
+    def _find_in_extracted(pkg_path, rel):
+        """懒解压一个题目包（带缓存），在其 base_dir / 根目录里找 rel。"""
+        hit = _PKG_EXTRACT_CACHE.get(pkg_path)
+        if hit is None:
+            try:
+                _d, tdir, bdir = _open_package_zip(pkg_path)
+                hit = (tdir, bdir)
+                _PKG_EXTRACT_CACHE[pkg_path] = hit
+            except Exception as e:
+                print(f"[REPLAY] 解压原题目包失败: {e}")
+                return None
+        tdir, bdir = hit
+        for base in (bdir, tdir):
+            cand = os.path.join(base, rel)
+            if os.path.isfile(cand):
+                return cand
+        return None
+
     def _detail_pkg_card(self, data):
         """题目内容卡片：Part A 原文 / Part B 情景对话 / Part C 故事复述。
 
@@ -6817,7 +12541,17 @@ class HistoryPage(QWidget):
             body, bv = _d_panel('#F4F9FE', '#D8E8F6', margins=(14, 12, 14, 13))
             bv.addWidget(_d_label(str(pa.get('hidden_text', '无')),
                                   13, '#22333F', wrap=True, selectable=True))
-            cv.addWidget(_d_section('Part A 原文', '#1565C0', body))
+            # Part A 的原文媒体是视频（包内 content.mp4）：详情页不内嵌画面，
+            # 点「打开视频」交给系统默认播放器（用户指定的降级路径）。
+            _pa_vid = str(pa.get('video') or '')
+            trail = None
+            if _pa_vid:
+                trail = _AudioReplayWidget(
+                    lambda n=_pa_vid: self._resolve_pkg_media(n, data),
+                    label="打开视频", width=148, external=True,
+                    tint="#1565C0")
+            cv.addWidget(_d_section('Part A 原文', '#1565C0', body,
+                                    size=16, trailing=trail))
 
         # ── Part B 情景对话 ──
         pb = pkg.get('partB', {}) or {}
@@ -6831,34 +12565,47 @@ class HistoryPage(QWidget):
             sit, sv = _d_panel('#FFF9E8', '#F0E3B8', margins=(13, 10, 13, 11))
             sv.addWidget(_d_label(str(pb.get('situation', '无')),
                                   13, '#4A3C12', wrap=True, selectable=True))
-            wv.addWidget(_d_section('情景', '#B8860B', sit))
+            wv.addWidget(_d_section('情景', '#B8860B', sit, size=14))
 
             lt = pb.get('listening_text', '')
             if lt:
                 ltp, lv = _d_panel('#F1F7FC', '#D5E5F2', margins=(13, 10, 13, 11))
                 lv.addWidget(_d_label(str(lt), 13, '#22333F',
                                       wrap=True, selectable=True))
-                wv.addWidget(_d_section('听原文', '#1565C0', ltp))
+                # 包内的听原文官方录音（如 content.mp3）→ 标题右侧「原文回放」
+                _lt_audio = str(pb.get('listening_audio') or '')
+                trail = None
+                if _lt_audio:
+                    trail = _AudioReplayWidget(
+                        lambda n=_lt_audio: self._resolve_pkg_media(n, data),
+                        tint="#1565C0")
+                wv.addWidget(_d_section('听原文', '#1565C0', ltp, size=14,
+                                        trailing=trail))
 
             three_q = pb.get('three_questions', []) or []
             if three_q:
                 p, pv = _d_panel('#FAF3FD', '#E6D3F0', margins=(10, 9, 10, 10), spacing=4)
                 for i, q in enumerate(three_q):
                     pv.addWidget(self._detail_qa_row(
-                        f'Q{i + 1}', q.get('cn_prompt', ''), q.get('hidden_answer', ''),
-                        '#9C27B0'))
-                wv.addWidget(_d_section('三问', '#8E44AD', p))
+                        f'Q{i + 1}', q.get('cn_prompt', ''), _answer_refs_text(q),
+                        '#9C27B0',
+                        audio=q.get('en_audio'),
+                        # ❗11-14 用户要求：三问答案附上「原文回答」（英文机答文本）
+                        reply=str(q.get('en_answer') or ''),
+                        data=data))
+                wv.addWidget(_d_section('三问', '#8E44AD', p, size=14))
 
             five_a = pb.get('five_answers', []) or []
             if five_a:
                 p, pv = _d_panel('#F1F9F2', '#CDE8D2', margins=(10, 9, 10, 10), spacing=4)
                 for i, a in enumerate(five_a):
                     pv.addWidget(self._detail_qa_row(
-                        f'A{i + 1}', a.get('en_question', ''), a.get('hidden_answer', ''),
-                        '#4CAF50'))
-                wv.addWidget(_d_section('五答', '#16A085', p))
+                        f'A{i + 1}', a.get('en_question', ''), _answer_refs_text(a),
+                        '#4CAF50',
+                        audio=a.get('q_audio'), data=data))
+                wv.addWidget(_d_section('五答', '#16A085', p, size=14))
 
-            cv.addWidget(_d_section('Part B 情景对话', '#B26A00', wrap))
+            cv.addWidget(_d_section('Part B 情景对话', '#B26A00', wrap, size=16))
 
         # ── Part C 故事复述 ──
         pc = pkg.get('partC', {}) or {}
@@ -6886,7 +12633,15 @@ class HistoryPage(QWidget):
                                       wrap=True, selectable=True))
                 r.addWidget(vp, 1)
                 bv.addLayout(r)
-            cv.addWidget(_d_section('Part C 故事复述', '#C0392B', body))
+            # Part C 独白官方录音（包内如 contentB.mp3）→ 标题右侧「原文回放」
+            _pc_audio = str(pc.get('audio') or '')
+            trail = None
+            if _pc_audio:
+                trail = _AudioReplayWidget(
+                    lambda n=_pc_audio: self._resolve_pkg_media(n, data),
+                    tint="#C0392B")
+            cv.addWidget(_d_section('Part C 故事复述', '#C0392B', body,
+                                    size=16, trailing=trail))
 
         # 三个 Part 一个都没有 → 这张卡没必要出现
         if cv.count() <= 2:          # 2 = 标题行 + 分割线
@@ -6894,8 +12649,16 @@ class HistoryPage(QWidget):
             return None
         return card
 
-    def _detail_qa_row(self, tag, prompt, answer, color):
-        """题目内容里的「Q1 中文提示 → 隐藏答案」一行。"""
+    def _detail_qa_row(self, tag, prompt, answer, color,
+                       audio=None, reply="", data=None):
+        """题目内容里的「Q1 中文提示 → 隐藏答案」一行。
+
+        2026-11-14 扩展：
+        · audio：包内的官方音频相对文件名（三问机答 en_audio / 五答问题
+          q_audio）→ 行右侧加「原文回放」内嵌小播放器；
+        · reply：三问的「英文机答」（en_answer）—— 原文回答文本，
+          附在参考问句下面一起展示。
+        """
         f = QFrame()
         f.setObjectName("dQA")
         f.setStyleSheet(f"#dQA{{background:#FFFFFF;border:none;"
@@ -6919,7 +12682,21 @@ class HistoryPage(QWidget):
             col.addWidget(_d_label(str(prompt), 12, D_SUB, wrap=True, selectable=True))
         col.addWidget(_d_label(str(answer), 13, '#22333F',
                                wrap=True, selectable=True))
+        if reply:
+            rv = QHBoxLayout()
+            rv.setSpacing(6)
+            rtag = _d_label("原文回答", 11, '#9C27B0', wrap=False)
+            rtag.setStyleSheet("background:transparent;")
+            rv.addWidget(rtag)
+            rv.addWidget(_d_label(str(reply), 12, '#4A3C56',
+                                  wrap=True, selectable=True), 1)
+            col.addLayout(rv)
         h.addLayout(col, 1)
+
+        if audio:
+            h.addWidget(_AudioReplayWidget(
+                lambda n=str(audio), d=data or {}: self._resolve_pkg_media(n, d),
+                width=236, tint=color), 0, Qt.AlignVCenter)
         return f
 
     def _detail_dialog(self, body):
@@ -7290,12 +13067,12 @@ class HistoryPage(QWidget):
                              ' style="background:#fdf2ff;border:1px solid #e1bee7;border-radius:4px;margin-bottom:8px">')
                     for i, q in enumerate(three_q):
                         prompt = q.get('cn_prompt', '')
-                        answer = q.get('hidden_answer', '')
+                        answer = _answer_refs_html(q)
                         h.append(f'<tr>'
                                  f'<td style="padding:5px 10px;white-space:nowrap;color:#8e44ad;font-size:12px;width:35%">'
                                  f'<b>Q{i+1}</b> {_esc(prompt)}</td>'
                                  f'<td style="padding:5px 10px;font-size:12px;line-height:1.6;border-top:1px solid #f3e5f5">'
-                                 f'{_esc(answer)}</td></tr>')
+                                 f'{answer}</td></tr>')
                     h.append('</table>')
 
                 five_a = pb.get('five_answers', [])
@@ -7305,12 +13082,12 @@ class HistoryPage(QWidget):
                              ' style="background:#e8f5e9;border:1px solid #a5d6a7;border-radius:4px">')
                     for i, a in enumerate(five_a):
                         question = a.get('en_question', '')
-                        answer = a.get('hidden_answer', '')
+                        answer = _answer_refs_html(a)
                         h.append(f'<tr>'
                                  f'<td style="padding:5px 10px;white-space:nowrap;color:#16a085;font-size:12px;width:35%">'
                                  f'<b>A{i+1}</b> {_esc(question)}</td>'
                                  f'<td style="padding:5px 10px;font-size:12px;line-height:1.6;border-top:1px solid #c8e6c9">'
-                                 f'{_esc(answer)}</td></tr>')
+                                 f'{answer}</td></tr>')
                     h.append('</table>')
 
                 h.append('</td></tr></table>')
@@ -7442,21 +13219,35 @@ def _vosk_model_ansi(path):
 def load_vosk_model():
     if not VOSK_AVAILABLE:
         return None
-    if not os.path.exists(MODEL_PATH):
+    # ❗11-14 修复「默认路径报 Vosk 模型不可用，手动指定别的路径就正常，
+    #   再指回原本的路径也正常」：component_dir() 只拼 model_root/标准名，
+    #   而安装包内置的 vosk 模型在 _internal/ 下，两者根目录不同 → 默认路径
+    #   根本不存在。component_status() / refresh_runtime_paths() 走的都是
+    #   resolve_component_dir()（带内置候选回退），所以自检显示「√ 可用」、
+    #   重新批改却加载失败。用户在设置里手动指定路径会写 model_dirs 覆盖
+    #   root，令 component_dir() 恰好指到真实模型目录 —— 于是换路径好、
+    #   换回原路径也好，跟模型文件本身、下载、缓存都无关。
+    model_path = resolve_component_dir("vosk")
+    if not _component_valid("vosk", model_path):
         return None
     try:
-        return Model(MODEL_PATH)
+        from vosk import Model as _VoskModel
+    except Exception as e:
+        print(f"[VOSK] vosk 导入失败: {e}")
+        return None
+    try:
+        return _VoskModel(model_path)
     except Exception as e:
         # 中文路径兜底：改用 ANSI 编码重试（详见 _vosk_model_ansi 注释）
-        m = _vosk_model_ansi(MODEL_PATH)
+        m = _vosk_model_ansi(model_path)
         if m is not None:
-            print(f"[VOSK] 路径含非 ASCII 字符，已用 ANSI 兼容模式加载模型: {MODEL_PATH}")
+            print(f"[VOSK] 路径含非 ASCII 字符，已用 ANSI 兼容模式加载模型: {model_path}")
             return m
         print(f"[VOSK] 模型加载失败: {type(e).__name__}: {e}")
         return None
 
-# ===== 更新检查（仅提示，不自动下载/替换）=====
-APP_VERSION = "2.4"   # 当前版本号；发布新版本时只改这一处
+# ===== 更新检查（提示 + 一键自动更新：下载安装包→安装向导→自动重启）=====
+APP_VERSION = "2.8"   # 当前版本号；发布新版本时只改这一处
 # version.json 放在 GitHub 仓库根目录。更新源顺序：
 #   1) GitHub API：读实时文件、无 CDN 缓存，改完立即生效（优先）；
 #   2) jsDelivr：国内直连快，但有缓存，作兜底；
@@ -7517,11 +13308,23 @@ class UpdateChecker(QThread):
                 return
             latest = str(info.get("version", ""))
             if latest and self._is_newer(latest, APP_VERSION):
-                print(f"[UPDATE] 发现新版本 {latest}（本机 {APP_VERSION}），下载链接: {info.get('url', '')}")
+                # setup_url / setup_size / setup_sha256 是「自动更新」用的安装包直链与新字段；
+                # 老版本客户端只认 url，忽略多出来的字段，所以向下兼容。
+                _setup_url = str(info.get("setup_url", "") or "").strip()
+                _setup_size = 0
+                try:
+                    _setup_size = int(info.get("setup_size", 0) or 0)
+                except Exception:
+                    _setup_size = 0
+                print(f"[UPDATE] 发现新版本 {latest}（本机 {APP_VERSION}），"
+                      f"安装包: {_setup_url or '(未提供直链)'}")
                 self.update_available.emit({
                     "version": latest,
                     "notes": info.get("notes", ""),
                     "url": info.get("url", ""),
+                    "setup_url": _setup_url,
+                    "setup_size": _setup_size,
+                    "setup_sha256": str(info.get("setup_sha256", "") or "").strip(),
                 })
             else:
                 print(f"[UPDATE] 已是最新（本机 {APP_VERSION} >= 远端 {latest}），无需更新")
@@ -7540,35 +13343,1063 @@ class UpdateChecker(QThread):
             return False
 
 
-if __name__ == "__main__":
-    # 启动时打印资源路径（已自动写入诊断日志）
-    _lines = []
-    _lines.append("=" * 60)
-    _lines.append(f"冻结模式: {getattr(sys, 'frozen', False)}  |  _BASE_DIR: {_BASE_DIR}")
-    _lines.append(f"_INTERNAL_DIR: {_INTERNAL_DIR}")
-    _vlc_status = os.environ.get("VLC_PLUGIN_PATH", "")
-    _lines.append(f"VLC  : {'本地 ' + _vlc_status if _vlc_status else '未找到本地, 注册表也未找到'}")
-    _lines.append(f"Vosk : {MODEL_PATH} {'√' if os.path.isdir(MODEL_PATH) else '✗ 未找到'}")
-    _lines.append(f"BGE  : {_BGE_MODEL_DIR}")
-    _lines.append(f"      model_optimized.onnx: {'√' if os.path.isfile(os.path.join(_BGE_MODEL_DIR, 'model_optimized.onnx')) else '✗ 未找到'}")
-    _lines.append(f"      fastembed 可用: {_FASTEMBED_AVAILABLE}")
-    _lines.append(f"TTS  : edge-tts 神经语音 {'√ 可用' if EDGE_TTS_AVAILABLE else '✗ 未安装/不可用(将用系统SAPI5, 音质较差)'} ({TTS_EDGE_VOICE})")
-    if not os.path.isdir(_BGE_MODEL_DIR):
-        _lines.append(f"      ⚠ 模型目录不存在，Part B/C 将回退简单匹配")
-    elif not _FASTEMBED_AVAILABLE:
-        _lines.append(f"      ⚠ fastembed 不可用，Part B/C 将回退简单匹配")
-    _lines.append("=" * 60)
-    for _line in _lines:
-        print(_line)
+# ---------------------------- 自动更新：下载安装包 ----------------------------
+UPDATE_DIRNAME = "updates"
 
-    app = QApplication(sys.argv)
+# 更新包下载源：GitHub release 直连在国内实测常只有 0.1 MB/s（135MB 要 20 分钟以上），
+# 下面几个是「在原始 URL 前直接拼前缀」的通用加速代理，下载前先测速再挑最快的；
+# 直连永远留在候选里（代理全挂时仍能下）。
+_UPDATE_GH_PROXIES = [
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://ghfast.top/",
+]
+
+
+def _update_urls(setup_url):
+    """安装包候选源：GitHub 直连 + 加速前缀。非 GitHub 地址原样返回（只有它自己）。"""
+    u = str(setup_url or "").strip()
+    if not u:
+        return []
+    cands = [u]
+    if "github.com/" in u:
+        for pre in _UPDATE_GH_PROXIES:
+            cand = pre + u
+            if cand not in cands:
+                cands.append(cand)
+    return cands
+
+
+def _update_dir():
+    """安装包落地目录（挂在可写数据根下，`{localappdata}\\SoloTalk\\updates`）。"""
+    d = os.path.join(_DATA_DIR, UPDATE_DIRNAME)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _update_pkg_path(url, version=""):
+    """安装包本地路径：优先用 URL 里的文件名，取不到就用版本号拼。"""
+    name = ""
+    try:
+        name = os.path.basename(urllib.parse.urlparse(url).path)
+        name = urllib.parse.unquote(name)
+    except Exception:
+        name = ""
+    if not name.lower().endswith(".exe"):
+        name = f"SoloTalk_Setup_{version or 'new'}.exe"
+    # 文件名里不许出现路径分隔符
+    name = name.replace("\\", "_").replace("/", "_")
+    return os.path.join(_update_dir(), name)
+
+
+def _local_pkg_ready(info):
+    """本地是否已经存在与 info 匹配的安装包（大小一致才算），有则返回路径。
+
+    用途：用户上次「稍后安装」后不用重新下 142MB。
+    """
+    url = str((info or {}).get("setup_url", "") or "")
+    if not url:
+        return ""
+    p = _update_pkg_path(url, str((info or {}).get("version", "")))
+    if not os.path.isfile(p):
+        return ""
+    try:
+        size = os.path.getsize(p)
+    except Exception:
+        return ""
+    expect = int((info or {}).get("setup_size", 0) or 0)
+    if expect and size != expect:
+        return ""
+    if size < 1024 * 1024:      # 太小的必然是坏包/错误页
+        return ""
+    return p
+
+
+def _cleanup_old_update_pkgs(max_age_days=14):
+    """清理 updates 里确实用不上的安装包。
+
+    只删两种：
+      ① 文件名版本 **正好等于** 当前程序版本 —— 就是刚装完的那个，留着没意义；
+      ② 下载后放了超过 max_age_days 天还没用 —— 早过期了，白占 135MB。
+
+    ❗绝不能按「版本号 <= 当前版本」判断（旧实现就是这么写的，踩了两次）：
+      它会把「已下载、还没装」的包一起删掉。实测日志 11:56:17：
+        「本地已有安装包，直接进入安装确认：…\\SoloTalk_Setup_2.7.exe」
+        「已清理 1 个过期安装包」
+      弹框说「包已就绪」的同一秒，包被删了，用户点「是」自然装不上，
+      还得从头再下 135MB。凡是「已就绪」的包都必须在磁盘上活到装完为止。
+    """
+    d = _update_dir()
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return
+
+    def _ver_key(v):
+        return tuple(int(x) for x in str(v).split(".") if x.strip().isdigit())
+
+    now = time.time()
+    removed = 0
+    for name in names:
+        if not name.lower().endswith(".exe"):
+            continue
+        path = os.path.join(d, name)
+        m = re.search(r"(\d+(?:\.\d+)+)", name)
+        same_as_installed = False
+        if m:
+            try:
+                same_as_installed = _ver_key(m.group(1)) == _ver_key(APP_VERSION)
+            except Exception:
+                same_as_installed = False
+        try:
+            too_old = (now - os.path.getmtime(path)) > max_age_days * 86400
+        except Exception:
+            too_old = False
+        if not (same_as_installed or too_old):
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+            print(f"[UPDATE] 清理安装包 {name}"
+                  f"（{'与当前版本相同，已装完' if same_as_installed else '超过 %d 天' % max_age_days}）")
+        except Exception as e:
+            print(f"[UPDATE] 清理旧安装包失败 {name}: {e}")
+    if removed:
+        print(f"[UPDATE] 已清理 {removed} 个过期安装包")
+
+
+class UpdateDownloader(QThread):
+    """下载新版安装包：复用 `_download_with_retry`（多源测速 + 断点续传 + 重试）。
+
+    体积约 140MB，GitHub 直链在国内实测常只有 0.1 MB/s（要 20 分钟以上），所以：
+    ① 先对 GitHub 直连 + 若干加速前缀做抽样测速，从最快的源开始下；
+    ② 保留 .part 断点，用户中途取消/失败后重来能接着下；
+    ③ 下完必须校验大小，再（可选）校验 SHA256。
+    """
+
+    sig_progress = pyqtSignal(int, int, float)   # done, total, MB/s
+    sig_status = pyqtSignal(str)                 # 阶段说明（测速 / 换源 / 重试）
+    sig_done = pyqtSignal(str)                   # 本地安装包路径
+    sig_fail = pyqtSignal(str)
+
+    def __init__(self, urls, dest, expected_size=0, expect_sha256="", parent=None):
+        super().__init__(parent)
+        # urls 可以是单个 URL，也可以是候选源列表（多于一个时会先测速排序）
+        self.urls = [urls] if isinstance(urls, str) else [u for u in (urls or []) if u]
+        self.url = self.urls[0] if self.urls else ""
+        self.dest = dest
+        self.expected_size = int(expected_size or 0)
+        self.expect_sha256 = (expect_sha256 or "").strip().lower()
+        self._cancel = threading.Event()
+        self._last_t = 0.0
+        self._last_done = 0
+        self._speed = 0.0
+
+    def cancel(self):
+        self._cancel.set()
+
+    def _on_progress(self, done, total, label=""):
+        if done < 0:      # -1 是「正在测速/换源/重试」的心跳，不是真实字节数
+            self.sig_status.emit(str(label or ""))
+            return
+        now = time.time()
+        if not self._last_t:
+            self._last_t, self._last_done = now, done
+        elif now - self._last_t >= 0.4:
+            dt = max(0.001, now - self._last_t)
+            self._speed = max(0.0, (done - self._last_done) / dt / (1024 * 1024))
+            self._last_t, self._last_done = now, done
+        self.sig_progress.emit(int(done), int(total or self.expected_size), self._speed)
+
+    def run(self):
+        try:
+            os.makedirs(os.path.dirname(self.dest) or ".", exist_ok=True)
+            print(f"[UPDATE] 候选下载源 {len(self.urls)} 个："
+                  + "、".join(_host_of(u) for u in self.urls))
+            ok, err = _download_with_retry(
+                self.urls, self.dest, progress=self._on_progress,
+                cancel=self._cancel, attempts=2, label="更新包",
+                pick=True, pick_skip_head=True, parts=_UPDATE_PARTS)
+            if not ok:
+                self.sig_fail.emit(err or "下载失败（网络中断或更新源不可用）")
+                return
+            size = os.path.getsize(self.dest)
+            if self.expected_size and size != self.expected_size:
+                try:
+                    os.remove(self.dest)
+                except Exception:
+                    pass
+                self.sig_fail.emit(
+                    f"安装包不完整（{size} / 应为 {self.expected_size} 字节），已删除，请重试")
+                return
+            if self.expect_sha256:
+                h = hashlib.sha256()
+                with open(self.dest, "rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(chunk)
+                if h.hexdigest().lower() != self.expect_sha256:
+                    try:
+                        os.remove(self.dest)
+                    except Exception:
+                        pass
+                    self.sig_fail.emit("安装包校验失败（SHA256 不符），已删除，请重试")
+                    return
+            print(f"[UPDATE] 安装包下载完成：{self.dest}（{size} 字节）")
+            self.sig_done.emit(self.dest)
+        except Exception as e:
+            print(f"[UPDATE] 下载异常: {type(e).__name__}: {e}")
+            self.sig_fail.emit(f"{type(e).__name__}: {e}")
+
+
+class UpdateDownloadDialog(QDialog):
+    """下载进度框：进度条 + 速度 + 取消。
+
+    下载成功 accept 并把路径写进 `downloaded_path`；
+    用户取消 → reject（`err` 为空、路径为空，调用方直接静默返回）；
+    下载失败 → reject 并填 `err`。
+    """
+
+    def __init__(self, parent, info):
+        super().__init__(parent)
+        self.info = info or {}
+        self.downloaded_path = ""
+        self.err = ""
+        self._dl = None
+        ver = str(self.info.get("version", ""))
+        url = str(self.info.get("setup_url", "") or "")
+        self.dest = _update_pkg_path(url, ver)
+
+        self.setWindowTitle("下载更新")
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.setMinimumWidth(470)
+        self.setModal(True)
+        self.setStyleSheet(f"QDialog {{ background:{D_CARD}; }}")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 18)
+        root.setSpacing(12)
+        root.addWidget(_d_label(f"正在下载 SoloTalk {ver}", 16, D_TEXT, medium=True))
+        self.hint = _d_label("正在连接更新服务器…", 12, D_MUTED)
+        root.addWidget(self.hint)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        self.bar.setFixedHeight(10)
+        self.bar.setTextVisible(False)
+        self.bar.setStyleSheet(
+            "QProgressBar { background:#EAF0F5; border:none; border-radius:5px; }"
+            f"QProgressBar::chunk {{ background:{D_ACCENT_DEEP}; border-radius:5px; }}")
+        root.addWidget(self.bar)
+        self.detail = _d_label("", 12, D_SUB)
+        root.addWidget(self.detail)
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFixedHeight(38)
+        self.btn_cancel.setMinimumWidth(104)
+        _bind_font(self.btn_cancel, 13)
+        self.btn_cancel.setStyleSheet(FluentMessageDialog._btn_qss("secondary"))
+        self.btn_cancel.clicked.connect(self._on_cancel)
+        foot.addWidget(self.btn_cancel)
+        root.addLayout(foot)
+
+        self._dl = UpdateDownloader(
+            _update_urls(url) or [url], self.dest,
+            expected_size=self.info.get("setup_size", 0),
+            expect_sha256=self.info.get("setup_sha256", ""),
+            parent=self)
+        self._dl.sig_progress.connect(self._on_progress)
+        self._dl.sig_status.connect(self._on_status)
+        self._dl.sig_done.connect(self._on_done)
+        self._dl.sig_fail.connect(self._on_fail)
+        QTimer.singleShot(0, self._dl.start)
+
+    def _on_status(self, text):
+        """测速 / 换源 / 重试阶段的心跳：进度条还没动，得让用户看到没卡死。"""
+        t = str(text or "").strip()
+        if t:
+            self.hint.setText(f"{t}…")
+
+    def _on_progress(self, done, total, speed):
+        if not getattr(self, "_started_shown", False):
+            self._started_shown = True
+            self.hint.setText("下载中…可以点「取消」暂停，下次会接着下（断点续传）")
+        if total > 0:
+            self.bar.setValue(int(min(1000, done * 1000.0 / total)))
+            self.detail.setText(
+                f"{done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                + (f"    {speed:.1f} MB/s" if speed > 0.05 else ""))
+        else:
+            self.bar.setValue(0)
+            self.detail.setText(f"{done / 1048576:.1f} MB" +
+                                (f"    {speed:.1f} MB/s" if speed > 0.05 else ""))
+
+    def _on_done(self, path):
+        self.downloaded_path = path
+        self.accept()
+
+    def _on_fail(self, msg):
+        self.err = msg or "下载失败"
+        self.reject()
+
+    def _on_cancel(self):
+        if self._dl is not None:
+            self._dl.cancel()
+        self.reject()
+
+    def closeEvent(self, event):
+        if self._dl is not None and self._dl.isRunning():
+            self._dl.cancel()
+        super().closeEvent(event)
+
+
+# ================== 组件下载/安装对话框（首次启动向导 & 模型检查页共用） ==================
+class ModelSetupWorker(QThread):
+    """后台下载并安装组件：进度/单项结果/总结果都通过信号回 UI 线程。
+
+    三个组件来自**不同服务器**（vosk=alphacephei / bge=hf-mirror / mpv=SourceForge-GitHub），
+    各自限速互不干扰，所以并行下是真的更快：慢的 vosk（40~90KB/s）在后台慢慢跑，
+    bge（5.7MB/s）不会被它堵住。实测同一主机多线程分块反而更慢，所以这里是
+    「每组件一个线程」，不是「同一文件分块并发」。
+    """
+    sig_progress = pyqtSignal(float, str)     # 0~1 总进度, 说明文字
+    sig_item = pyqtSignal(str, bool, str)     # key, 是否成功, 说明
+    sig_done = pyqtSignal(dict)               # {key: (ok, msg)}
+
+    def __init__(self, keys, parent=None, parallel=True):
+        super().__init__(parent)
+        self.keys = [k for k in COMPONENT_ORDER if k in keys]
+        self.parallel = bool(parallel) and len(self.keys) > 1
+        self._cancel = threading.Event()
+        self._prog = {}                       # key -> (done, total, label)
+        self._lock = threading.Lock()
+        self._results = {}
+
+    def cancel(self):
+        self._cancel.set()
+
+    # ---------- 子线程侧 ----------
+    def _set_prog(self, key, done, total, label):
+        with self._lock:
+            self._prog[key] = (max(done, 0), total or 0, label or "")
+
+    def _run_one(self, key):
+        def _cb(done, total, label=""):
+            self._set_prog(key, done, total, label)
+        ok, msg = install_component(key, _cb, self._cancel)
+        with self._lock:
+            self._results[key] = (ok, msg)
+        self.sig_item.emit(key, ok, msg)
+
+    # ---------- 汇总 ----------
+    def _emit_progress(self):
+        with self._lock:
+            snap = dict(self._prog)
+        n = max(len(self.keys), 1)
+        frac, parts = 0.0, []
+        for key in self.keys:
+            done, total, label = snap.get(key, (0, 0, ""))
+            frac += (min(1.0, done / float(total)) if total else 0.0) / n
+            short = COMPONENT_META[key]["name"].split()[0]
+            parts.append(f"{short} {_human_size(done)}/{_human_size(total)}" if total
+                         else f"{short} {label or '准备中…'}")
+        head = "并行下载：" if self.parallel else "下载："
+        self.sig_progress.emit(min(1.0, max(0.0, frac)), head + " · ".join(parts))
+
+    def run(self):
+        if not self.parallel:                 # 单组件：沿用原来的同步路径
+            key = self.keys[0]
+            self.sig_item.emit(key, False, "准备中…")
+            self._prog[key] = (0, 0, "准备中…")
+
+            def _cb(done, total, label=""):
+                self._set_prog(key, done, total, label)
+                self._emit_progress()
+            ok, msg = install_component(key, _cb, self._cancel)
+            self._results[key] = (ok, msg)
+            self.sig_item.emit(key, ok, msg)
+            self.sig_done.emit(dict(self._results))
+            return
+
+        threads = []
+        for key in self.keys:
+            self._prog[key] = (0, 0, "准备中…")
+            self.sig_item.emit(key, False, "准备中…")
+            t = threading.Thread(target=self._run_one, args=(key,), daemon=True)
+            threads.append(t)
+            t.start()
+        # 主线程汇总：每 200ms 刷新一次进度条，等所有子线程收工
+        while True:
+            self._emit_progress()
+            if not any(t.is_alive() for t in threads):
+                break
+            if self._cancel.is_set() and all(
+                    not t.is_alive() for t in threads):
+                break
+            time.sleep(0.2)
+        for t in threads:
+            t.join()
+        self._emit_progress()
+        with self._lock:
+            self.sig_done.emit(dict(self._results))
+
+
+class ModelSetupDialog(QDialog):
+    """下载/安装 vosk / bge / mpv 的对话框。
+
+    first_run=True 时作为首次启动向导：自动开始下载，mpv 缺失时不允许跳过
+    （没有播放组件练习页无法创建，程序起不来）。
+    """
+
+    def __init__(self, keys, parent=None, first_run=False):
+        super().__init__(parent)
+        self.keys = [k for k in COMPONENT_ORDER if k in keys]
+        self.first_run = first_run
+        self.results = {}
+        self.worker = None
+        self._rows = {}
+        self.setWindowTitle("SoloTalk 组件安装" if first_run else "下载组件")
+        self.setModal(True)
+        # 标题栏：去掉帮助按钮，补上最小化（下载几十 MB 时用户想把它收起来干别的）
+        self.setWindowFlags((self.windowFlags() | Qt.WindowMinimizeButtonHint)
+                            & ~Qt.WindowContextHelpButtonHint)
+        # 窗口图标要在 show 之前设好：模态框不会自动继承应用图标，
+        # 晚一步标题栏就会先闪一下系统默认图标
+        _ico = _resolve_resource_file("xixi.ico")
+        if _ico:
+            self.setWindowIcon(QIcon(_ico))
+        self.setMinimumWidth(600)
+        self.setObjectName("mdRoot")
+        self.setStyleSheet(
+            f"#mdRoot {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            f" stop:0 {D_BG_TOP}, stop:1 {D_BG_BOT}); }}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 18)
+        root.setSpacing(14)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        ic = QLabel()
+        ic.setFixedSize(34, 34)
+        ic.setAlignment(Qt.AlignCenter)
+        ic.setPixmap(_svg_pixmap(D_ICON_PKG, D_ACCENT_DEEP, 26))
+        ic.setStyleSheet("background:transparent;")
+        head.addWidget(ic, 0, Qt.AlignTop)
+        hcol = QVBoxLayout()
+        hcol.setSpacing(5)
+        _t = _d_label("首次使用，需要下载运行组件" if first_run else "下载运行组件",
+                      16, D_TEXT, medium=True, wrap=False)
+        _s = _d_label(
+            "以下组件不随安装包分发，下载一次即可离线使用；各组件并行下载，"
+            "进度可中断，下次启动会继续（已下载部分自动续传）。",
+            12, D_MUTED, wrap=True)
+        hcol.addWidget(_t)
+        hcol.addWidget(_s)
+        head.addLayout(hcol, 1)
+        # 头几十 MB 常常「进度条不动、数字不涨」（测速 + 建连 + 解压），
+        # 把话先说在前面，免得用户以为卡死直接关掉 —— 首次启动最容易死在这一步。
+        self.lb_tip = _d_label("刚开始可能会慢，请耐心等待", 12, "#B26A00",
+                               medium=True, wrap=False)
+        self.lb_tip.setStyleSheet(
+            "background:#FFF7E8; border:1px solid #FFDDA6; border-radius:9px;"
+            " padding:5px 10px; color:#B26A00;")
+        self.lb_tip.setToolTip("首次下载要先测速选源、建连，前一会儿进度可能几乎不动，属正常现象")
+        head.addWidget(self.lb_tip, 0, Qt.AlignTop | Qt.AlignRight)
+        root.addLayout(head)
+
+        # 下载到哪儿：让用户一开始就看见落盘位置（可在「更多 → 模型检查」里改）
+        _root = ""
+        try:
+            _root = get_model_root()
+        except Exception:
+            pass
+        _free = ""
+        try:
+            _free = f"（剩余空间 {_human_size(shutil.disk_usage(_root or _BASE_DIR).free)}）"
+        except Exception:
+            pass
+        root.addWidget(_d_label(f"下载到：{_root}  {_free}", 12, D_SUB, wrap=True))
+
+        # 实际用上的下载源（多源自动测速择优后才定下来，所以这里是动态回显）
+        self._src_txt = "下载源：待下载开始时自动测速择优"
+        self.lb_src = _d_label(self._src_txt, 12, D_SUB, wrap=True)
+        root.addWidget(self.lb_src)
+
+        # 组件清单
+        for key in self.keys:
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(10)
+            name = _d_label(f"{COMPONENT_META[key]['name']}", 14, D_TEXT, wrap=False)
+            size = _d_label(COMPONENT_META[key]["size_hint"], 12, D_MUTED, wrap=False)
+            state = _d_label("待下载", 12, D_SUB, wrap=False)
+            rl.addWidget(name, 1)
+            rl.addWidget(size)
+            rl.addWidget(state)
+            row.setStyleSheet(
+                f"background:{D_CARD}; border:1px solid {D_BD}; border-radius:10px;")
+            self._rows[key] = state
+            root.addWidget(row)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setStyleSheet(
+            f"QProgressBar {{ background:#E8EEF4; border:none; border-radius:4px; }}"
+            f"QProgressBar::chunk {{ background:{D_ACCENT_DEEP}; border-radius:4px; }}")
+        root.addWidget(self.bar)
+
+        self.lb_status = _d_label("准备就绪", 12, D_SUB, wrap=True)
+        root.addWidget(self.lb_status)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        foot.addStretch(1)
+        self.btn_skip = QPushButton("以后再说")
+        self.btn_start = QPushButton("开始下载")
+        self.btn_cancel = QPushButton("取消下载")
+        self.btn_manual = QPushButton("手动下载页")
+        self.btn_close = QPushButton("完成")
+        for b, kind in ((self.btn_skip, "secondary"), (self.btn_start, "primary"),
+                        (self.btn_cancel, "secondary"), (self.btn_manual, "secondary"),
+                        (self.btn_close, "primary")):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(38)
+            b.setMinimumWidth(104)
+            _bind_font(b, 13, medium=(kind == "primary"))
+            b.setStyleSheet(FluentMessageDialog._btn_qss(kind))
+        self.btn_cancel.setVisible(False)   # 只在下载进行中出现
+        self.btn_manual.setVisible(False)   # 只在有失败项时出现
+        self.btn_close.setVisible(False)
+        self.btn_start.clicked.connect(self._start)
+        self.btn_cancel.clicked.connect(self._cancel)
+        self.btn_manual.clicked.connect(self._open_manual)
+        self.btn_close.clicked.connect(self.accept)
+        # 缺任一必需组件就不允许跳过：mpv 缺了练习页创建会直接失败，
+        # vosk/bge 缺了批改会静默退化（Part B/C 只按关键词给分），都会让用户以为软件坏了
+        _req_missing = any(COMPONENT_META[k].get("required") for k in self.keys)
+        self.btn_skip.setVisible(bool(first_run) and not _req_missing)
+        self.btn_skip.clicked.connect(self.reject)
+        foot.addWidget(self.btn_skip)
+        foot.addWidget(self.btn_start)
+        foot.addWidget(self.btn_cancel)
+        foot.addWidget(self.btn_manual)
+        foot.addWidget(self.btn_close)
+        root.addLayout(foot)
+
+        if first_run:
+            QTimer.singleShot(300, self._start)
+
+    # ---------- 下载流程 ----------
+    def _refresh_source_line(self):
+        """把每个组件**实际用上的**源回显出来（多源是下载前测速择优的，不回显用户看不见）。"""
+        parts = []
+        for k in self.keys:
+            hit = None
+            for lb, (h, _u) in _LAST_SOURCE.items():
+                if lb.split(" ")[0] == _COMPONENT_SRC_TOKEN.get(k, k) and h:
+                    hit = h
+                    break
+            if hit:
+                parts.append(f"{COMPONENT_META[k]['name']} → {hit}")
+        txt = "下载源：" + "；".join(parts) if parts else "下载源：正在测速择优…"
+        if txt != self._src_txt:
+            self._src_txt = txt
+            self.lb_src.setText(txt)
+
+    def _fit_status(self):
+        """状态文字变长后手动把窗口撑高。
+
+        ❗顶层窗口**不会**因为 QLabel 换行变长就自动长高（布局只会在现有高度里挤），
+        结果就是失败提示那一长串目录路径的最后一行被直接裁掉（"文字显示不全"）。
+        按当前宽度算出标签真正需要的高度（heightForWidth），差多少补多少。
+        用「文字 + 宽度」做缓存 —— 进度每 200ms 刷一次，重复计算会让标签反复抖。
+        """
+        try:
+            lb = self.lb_status
+            # 「文字 + 当前宽度」一起做缓存键：宽度变了（用户拉窗口）也要重新量
+            key = (lb.text(), lb.width())
+            if key == getattr(self, "_fitted_key", None):
+                return
+            self._fitted_key = key
+            lb.setMinimumHeight(0)          # 先复位，否则拿到的还是上一次撑出来的高度
+            self.layout().activate()
+            need = lb.heightForWidth(lb.width())
+            if need <= lb.height():
+                return
+            lb.setMinimumHeight(need)       # 定住下限，保证布局把这段高度给它
+            try:                            # 别撑出屏幕（进度提示/失败提示都可能很长）
+                _scr = QApplication.primaryScreen()
+                _max_h = (_scr.availableGeometry().height() - 40) if _scr else 100000
+            except Exception:
+                _max_h = 100000
+            self.resize(self.width(), min(self.height() + (need - lb.height()), _max_h))
+        except Exception as e:
+            print(f"[MODEL] 状态区自适应高度失败：{e}")
+
+    def showEvent(self, e):
+        """显示后宽度才最终确定 —— 这时再量一次（构造阶段 width 还是 0，量不准）。"""
+        super().showEvent(e)
+        QTimer.singleShot(0, self._fit_status)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._fit_status)   # 拉宽/拉窄后重新按新宽度算
+
+    def _start(self):
+        if self.worker and self.worker.isRunning():
+            return
+        # 「重试」只重跑还没成功的那几项，别把已装好的再下一遍（bge 有 133MB）
+        pending = [k for k in self.keys if not (self.results.get(k) or (False, ""))[0]]
+        self._src_txt = ""
+        self.lb_src.setText("下载源：正在测速择优…")
+        self.worker = ModelSetupWorker(pending or self.keys, self)
+        self.worker.sig_progress.connect(self._on_progress)
+        self.worker.sig_item.connect(self._on_item)
+        self.worker.sig_done.connect(self._on_done)
+        self.btn_start.setEnabled(False)
+        self.btn_cancel.setVisible(True)
+        self.btn_cancel.setEnabled(True)
+        self.btn_manual.setVisible(False)
+        self.btn_skip.setEnabled(False)
+        self.worker.start()
+
+    def _on_progress(self, frac, text):
+        self.bar.setValue(int(max(0.0, min(1.0, float(frac))) * 100))
+        if text:
+            self.lb_status.setText(text)
+            self._fit_status()
+        self._refresh_source_line()
+
+    def _on_item(self, key, ok, msg):
+        lb = self._rows.get(key)
+        if lb is None:
+            return
+        self._refresh_source_line()
+        lb.setToolTip(msg or "")
+        if ok:
+            lb.setText("已安装")
+            lb.setStyleSheet(f"color:#27ae60; font-size:12px;")
+        elif msg == "准备中…":
+            lb.setText("下载中…")
+            lb.setStyleSheet(f"color:{D_ACCENT_DEEP}; font-size:12px;")
+        elif msg and "取消" in msg:
+            lb.setText("已取消")
+            lb.setStyleSheet("color:#c0392b; font-size:12px;")
+        else:
+            lb.setText("失败")
+            lb.setStyleSheet("color:#c0392b; font-size:12px;")
+
+    def _on_done(self, results):
+        merged = dict(self.results)          # 多次「重试」的结果要累加，不能覆盖
+        merged.update(results or {})
+        self.results = merged
+        self._refresh_source_line()
+        # 结束态（成功 / 失败 / 已取消）「取消下载」就没用了 → 直接收起来，别灰着占地方
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.setEnabled(False)
+        refresh_runtime_paths()
+        failed = [k for k, v in self.results.items() if not v[0]]
+        if not failed:
+            self.btn_manual.setVisible(False)
+            self.bar.setValue(100)
+            self.lb_status.setText("全部安装完成，正在进入程序…")
+            self.btn_close.setVisible(True)
+            self.btn_close.setEnabled(True)
+            if self.first_run:
+                QTimer.singleShot(600, self.accept)
+            return
+        names = "、".join(COMPONENT_META[k]["name"] for k in failed)
+        self._failed = list(failed)
+        dirs = []
+        for _k in failed:
+            try:
+                _d = component_dir(_k)
+                if _d not in dirs:
+                    dirs.append(_d)
+            except Exception:
+                continue
+        # ❶ 多个目录就一行一个（挤在一行里既读不全也容易看错）
+        # ❷ lb_status 是 RichText 标签，直接 setText 的 \n 会被当空白折叠 → 必须走 _esc 转 <br>
+        # ❸ 允许鼠标选中复制，长路径好粘到资源管理器里
+        tip = ("\n".join(f"· {d}" for d in dirs)
+               if len(dirs) > 1 else (dirs[0] if dirs else get_model_root()))
+        self.lb_status.setText(_esc(
+            f"以下组件安装失败：{names}。\n"
+            f"可点「重试」继续（已下载部分会自动续传），或点「手动下载页」下载后解压，"
+            f"把内容放到：\n{tip}"))
+        self.lb_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._fit_status()
+        self.btn_start.setText("重试")
+        self.btn_start.setEnabled(True)
+        self.btn_manual.setVisible(True)
+        self.btn_close.setVisible(True)
+        self.btn_close.setEnabled(True)
+
+    def _open_manual(self):
+        """打开失败组件的官方下载页（多个失败就开第一个）。"""
+        keys = getattr(self, "_failed", None) or [k for k, v in (self.results or {}).items()
+                                                  if not v[0]]
+        for k in keys:
+            url = COMPONENT_META.get(k, {}).get("home")
+            if url:
+                try:
+                    QDesktopServices.openUrl(QUrl(url))
+                    return
+                except Exception as e:
+                    print(f"[MODEL] 打开下载页失败：{e}")
+
+    def _cancel(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.btn_cancel.setEnabled(False)
+            self.lb_status.setText("正在取消…（已下载的部分会保留，下次自动续传）")
+            self._fit_status()
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(4000)
+        super().closeEvent(event)
+
+
+def ensure_components_at_startup():
+    """首次启动：缺什么下载什么。返回 **(能否启动, 进软件后要后台补下的组件)**。在主窗口创建**之前**调用。
+
+    ❗分流（2026-10-31）：mpv 缺了练习页创建直接失败、vosk 缺了录不了音 → 必须在进主窗口前装好，
+    走首次启动向导（模态、有进度、可重试）；BGE 只影响 Part B/C 语义评分 → 不挡启动，
+    进软件后由 `_BackgroundComponentTask` 后台静默下载 + 右下角小提示。
+    """
+    try:
+        missing = [k for k in COMPONENT_ORDER if not component_status(k)["ok"]]
+    except Exception as e:
+        print(f"[MODEL] 组件检查失败（跳过自动下载）：{e}")
+        return True, []
+    if not missing:
+        return True, []
+    blocking = [k for k in missing if COMPONENT_META[k].get("required")]
+    deferred = [k for k in missing if not COMPONENT_META[k].get("required")]
+    if deferred:
+        print(f"[MODEL] 后台补下（不挡启动）：{deferred}")
+    if not blocking:
+        return True, deferred
+    print(f"[MODEL] 缺失组件：{blocking} → 弹出首次启动下载向导")
+    dlg = ModelSetupDialog(blocking, first_run=True)
+    dlg.exec_()
+    refresh_runtime_paths()
+    still = [k for k in COMPONENT_ORDER
+             if COMPONENT_META[k]["required"] and not component_status(k)["ok"]]
+    if still:
+        print(f"[MODEL] 必需组件仍缺失：{still}")
+        return False, []
+    # 装完 mpv/vosk 后模型根目录可能变过（用户改过路径）→ 重判一次谁还没好
+    deferred = [k for k in deferred if not component_status(k)["ok"]]
+    return True, deferred
+
+
+class _ModelStatusChip(QFrame):
+    """右上角常驻的「模型就绪」小条：Vosk / BGE 到底装没装好，一眼看见。
+
+    ❗为什么要有它：BGE 改成「进软件后后台下载」之后，用户在做题 / 看历史时无从知道它好没好；
+    而 BGE 没就绪时 Part B/C 会**静默**退化成关键词匹配 —— 分数看着不对却不知道为啥。
+    点一下直接跳到「更多 → 模型检查」（那里能重下 / 改路径）。
+
+    ❗位置（2026-10-31）：只放在「历史记录」页标题行右侧（`floating=False`，由宿主布局摆放）。
+    重批要用到 BGE/Vosk，所以只有在这一页才有意义；其他页面上一律不出现。
+    """
+
+    _LABEL = {"vosk": "Vosk", "bge": "BGE"}
+    OK_C, WAIT_C, BAD_C = "#1E8449", D_ACCENT_DEEP, "#C0392B"
+
+    def __init__(self, host, main_window=None, floating=False):
+        super().__init__(host)
+        self.host = host
+        self.mw = main_window
+        self.floating = floating        # True=浮在宿主右上角；False=交给宿主布局（历史页标题行）
+        self._dl = {}                      # key -> 0~1；有值说明正在后台下
+        self.setObjectName("mstChip")
+        self.setStyleSheet(
+            f"QFrame#mstChip {{ background:{D_CARD}; border:1px solid {D_BD};"
+            f" border-radius:12px; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(0)
+        self.lb = QLabel()
+        self.lb.setTextFormat(Qt.RichText)
+        self.lb.setStyleSheet("background:transparent;")
+        _bind_font(self.lb, 12)
+        lay.addWidget(self.lb)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击打开「更多 → 模型检查」（可重新下载 / 更改存放路径）")
+        self.refresh()
+        if self.floating:
+            host.installEventFilter(self)
+            self._place()
+            self.show()
+            self.raise_()
+        else:
+            self.show()
+
+    # ---------- 位置：宿主右上角 ----------
+    def _place(self):
+        try:
+            self.move(self.host.width() - self.width() - 18, 18)
+            self.raise_()
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, e):
+        if obj is self.host and e.type() in (QEvent.Resize, QEvent.Show):
+            self._place()
+        return False
+
+    def mousePressEvent(self, e):
+        try:
+            if self.mw is not None:
+                self.mw.central.setCurrentWidget(self.mw.more_page)
+                self.mw.more_page.nav.setCurrentRow(1)     # 1 = 模型检查
+        except Exception:
+            pass
+        super().mousePressEvent(e)
+
+    # ---------- 状态 ----------
+    def set_downloading(self, key, frac):
+        self._dl[key] = max(0.0, min(1.0, float(frac)))
+        self.refresh()
+
+    def refresh(self):
+        parts = []
+        for key in ("vosk", "bge"):
+            try:
+                ok = component_status(key)["ok"]
+            except Exception:
+                ok = False
+            if ok:
+                self._dl.pop(key, None)
+                color, txt = self.OK_C, "就绪"
+            elif key in self._dl:
+                color, txt = self.WAIT_C, f"下载中 {int(self._dl[key] * 100)}%"
+            else:
+                color, txt = self.BAD_C, "未就绪"
+            parts.append(f"{self._LABEL[key]} <span style='color:{color}'>{txt}</span>")
+        self.lb.setText("模型 " + " · ".join(parts))
+        self.adjustSize()
+        self._place()
+
+
+class _BackgroundComponentTask(QObject):
+    """进软件后后台补下的组件（目前只有 BGE）：静默下载 + 右下角一条小提示。
+
+    ❗不弹模态框：用户已经进到软件里了，做题/编辑都不该被打断；只在右下角给个
+    「在下载 + 进度」，下完自己消失。失败也不吵，只提示去「更多 → 模型检查」重试。
+    """
+
+    def __init__(self, keys, window, chip=None):
+        super().__init__(window)
+        self.keys = list(keys)
+        self.win = window
+        self.chip = chip                   # 右上角「模型就绪」条，跟着进度一起刷新
+        # QMainWindow 的子控件要挂到 centralWidget 上（直接挂窗口上有可能被它的布局挤掉）
+        self.host = window
+        try:
+            _cw = window.centralWidget() if hasattr(window, "centralWidget") else None
+            if _cw is not None:
+                self.host = _cw
+        except Exception:
+            pass
+        self.card = QFrame(self.host)
+        self.card.setObjectName("bgTaskCard")
+        self.card.setStyleSheet(
+            f"QFrame#bgTaskCard {{ background:{D_CARD}; border:1px solid {D_BD};"
+            f" border-radius:10px; }}")
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(6)
+        _names = "、".join(COMPONENT_META[k]["name"] for k in self.keys)
+        self.lb = _d_label(f"{_names} 下载中…", 12, D_TEXT, wrap=False)
+        self.sub = _d_label("正在测速选源…", 11, D_MUTED, wrap=False)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(4)
+        self.bar.setStyleSheet(
+            f"QProgressBar {{ background:#E8EEF4; border:none; border-radius:2px; }}"
+            f"QProgressBar::chunk {{ background:{D_ACCENT_DEEP}; border-radius:2px; }}")
+        lay.addWidget(self.lb)
+        lay.addWidget(self.sub)
+        lay.addWidget(self.bar)
+        self.card.setFixedWidth(286)
+        self.card.adjustSize()
+        window.installEventFilter(self)          # 窗口缩放时重新贴到右下角
+        if self.host is not window:
+            self.host.installEventFilter(self)
+        # 只在主页露脸：进了练习/编辑/历史等页面就收起来，回主页再冒出来
+        self.stack = getattr(window, "central", None)
+        self.home = getattr(window, "home_page", None)
+        self._closed = False
+        self._pending_hide = 0
+        self._hide_started = False
+        try:
+            if isinstance(self.stack, QStackedWidget):
+                self.stack.currentChanged.connect(self._sync_visibility)
+        except Exception:
+            pass
+        self._place()
+        self._sync_visibility()
+        self.worker = ModelSetupWorker(self.keys, None)
+        self.worker.sig_progress.connect(self._on_progress)
+        self.worker.sig_done.connect(self._on_done)
+        self.worker.start()
+        print(f"[MODEL] 后台补下任务已启动：{self.keys}")
+
+    # ---------- 位置 ----------
+    def _place(self):
+        try:
+            _h = self.host
+            self.card.move(_h.width() - self.card.width() - 18,
+                           _h.height() - self.card.height() - 18)
+            self.card.raise_()
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Resize, QEvent.Show) and obj in (self.win, self.host):
+            self._place()
+        return False
+
+    def _on_home(self):
+        """当前是不是停在主页（拿不到页面栈时按「是」处理，不至于把自己藏没了）。"""
+        try:
+            if isinstance(self.stack, QStackedWidget) and self.home is not None:
+                return self.stack.currentWidget() is self.home
+        except Exception:
+            pass
+        return True
+
+    def _sync_visibility(self):
+        """❗只在主页显示：做题/编辑页面右下角本来就有按钮，别在人家眼前挡着。"""
+        if self._closed:
+            self.card.hide()
+            return
+        try:
+            vis = bool(self._on_home())
+            self.card.setVisible(vis)
+            if not vis:
+                return
+            self.card.raise_()
+            self._place()
+            # 「已就绪/失败」的倒计时只在真正露出来之后才开始跑，
+            # 否则用户当时不在主页，回来时提示已经自己消失了。
+            if self._pending_hide and not self._hide_started:
+                self._hide_started = True
+                QTimer.singleShot(self._pending_hide, self._hide)
+        except Exception:
+            pass
+
+    # ---------- 进度 ----------
+    def _on_progress(self, frac, text):
+        try:
+            self.bar.setValue(int(max(0.0, min(1.0, float(frac))) * 100))
+            if self.chip is not None:
+                for _k in self.keys:
+                    self.chip.set_downloading(_k, frac)
+            if text:
+                # 单组件下载时文字是「下载：BGE 41.7 MB/127.8 MB」，前缀在这里是废话
+                self.sub.setText(text.replace("下载：", "").replace("并行下载：", "").strip())
+                self.card.adjustSize()
+                self._place()
+        except Exception:
+            pass
+
+    def _on_done(self, results):
+        print(f"[MODEL] 后台补下结束：{results}")
+        try:
+            self.win.removeEventFilter(self)
+        except Exception:
+            pass
+        refresh_runtime_paths()          # 让 BGE 立刻可用，不用重启
+        if self.chip is not None:
+            try:
+                self.chip.refresh()      # 下完把「下载中 42%」刷成「就绪」
+            except Exception:
+                pass
+        failed = [k for k, v in (results or {}).items() if not v[0]]
+        self.bar.hide()
+        if failed:
+            _names = "、".join(COMPONENT_META[k]["name"] for k in failed)
+            self.lb.setText(f"{_names} 下载未完成")
+            self.sub.setText("不影响做题；可到「更多 → 模型检查」重试")
+            self._pending_hide = 10000
+        else:
+            _names = "、".join(COMPONENT_META[k]["name"] for k in self.keys)
+            self.lb.setText(f"{_names} 已就绪")
+            self.sub.setText("Part B/C 语义评分已启用")
+            self._pending_hide = 3000
+        self.card.adjustSize()
+        self._sync_visibility()          # 倒计时由它按「是否在主页」来起
+
+    def _hide(self):
+        self._closed = True
+        try:
+            self.card.hide()
+            self.card.deleteLater()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    # 启动资源自检（已自动写入诊断日志）
+    _sep = "═" * 66
+    print(_sep)
+    print(f" SoloTalk {APP_VERSION} · 启动自检    "
+          f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(_sep)
+    print(f" 运行方式   {'打包版' if getattr(sys, 'frozen', False) else '源码版'}"
+          f"    工作目录 {_BASE_DIR}")
+    print(f" 模型目录   {get_model_root()}")
+    try:
+        for _k in COMPONENT_ORDER:
+            _st = component_status(_k)
+            print(f" {COMPONENT_META[_k]['name']:<14}{'√  ' if _st['ok'] else '✗  '}"
+                  f"{_st['version']} · {_st['path']}")
+            if not _st["ok"]:
+                print(f"                ⚠ {_st['detail']}")
+    except Exception as _e:
+        # 自检只是打印，绝不能因为状态检查异常挡住启动
+        print(f" 组件自检   跳过（{_e}）")
+        print(f" 播放后端   {('√  mpv(libmpv)      ' + str(_MPV_DLL_DIR)) if MPV_AVAILABLE else '✗  未找到 libmpv-2.dll → 无法播放视频/音频'}")
+    print(f" TTS        {('√  edge-tts  ' + TTS_EDGE_VOICE) if EDGE_TTS_AVAILABLE else '✗  未安装/不可用（将用系统 SAPI5，音质较差）'}")
+    try:
+        if not component_status("bge")["ok"]:
+            print("            ⚠ BGE 语义模型未就绪 → 进软件后后台下载（不挡启动）")
+        elif not _FASTEMBED_AVAILABLE:
+            print("            ⚠ fastembed 不可用，Part B/C 将回退简单匹配")
+    except Exception:
+        pass
+    # 原生崩溃栈单独放 _solo_diag_native.log；只有真崩过（有残留）才提示
+    if _native_leftover > 0:
+        print(f" ⚠ 原生崩溃   {os.path.basename(_diag_native_log)} 有 {_native_leftover} 字节残留"
+              f"（上次崩过，完整栈在里面）")
+    print(_sep)
+
+    _boot_tick("正在检查运行组件…")
+    # 启动画面已在模块早期建过 QApplication；这里复用，不能重复创建（Qt 只允许一个实例）
+    app = QApplication.instance() or QApplication(sys.argv)
     # 应用级图标：主窗口、所有对话框统一使用
     _app_icon = _resolve_resource_file("xixi.ico")
     if _app_icon:
         app.setWindowIcon(QIcon(_app_icon))
     app.setStyle("Fusion")
-    # ⚠️ Fusion 默认会解析成 SimSun（宋体），必须显式换成 DEFAULT_FONT_CHOICE（微软雅黑 UI）；
-    #    字体缺失时 _ui_font() 会自动回退 _FONT_FALLBACK
+    # ⚠️ Fusion 默认会解析成 SimSun（宋体），必须显式换成 DEFAULT_FONT_CHOICE
+    #    （现为随包内嵌的 Comic Sans MS）；字体缺失时 _ui_font() 会自动回退 _FONT_FALLBACK
     _load_app_fonts()
     # 用户上次在「更多 → 个性化」里选的字体
     try:
@@ -7587,6 +14418,8 @@ if __name__ == "__main__":
         QLabel { color: #2c3e50; }
         QPushButton { font-size:16px; padding:10px 20px; border-radius:6px; background:#ecf0f1; border:1px solid #bdc3c7; }
         QPushButton:hover { background:#dcdde1; }
+        QPushButton:disabled { background:#f2f4f7; border:1px solid #e3e8ed; color:#aeb8c4; }
+        QPushButton:disabled:hover { background:#f2f4f7; border:1px solid #e3e8ed; color:#aeb8c4; }
         QTextEdit, QLineEdit { border:1px solid #bdc3c7; border-radius:4px; padding:6px; }
 
         /* ---------- 滚动条：Fluent 风格（细、圆角、无箭头、透明底） ---------- */
@@ -7619,8 +14452,99 @@ if __name__ == "__main__":
         QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
 
         QScrollArea { border: none; background: transparent; }
+
+        /* ---------- 悬停提示：Windows 深色模式下原生是黑块，统一改成全局浅色卡片 ---------- */
+        QToolTip { background:#FFFFFF; color:#22333F;
+                   border:1px solid #D7E0E8; border-radius:8px;
+                   padding:6px 9px; font-size:12px; }
     """)
-    window = MainWindow()
+    # 双保险：Windows 深色模式下原生 tooltip 取的是调色板颜色，个别 Qt 平台插件
+    # 会忽略 QToolTip 的 QSS；这里把 ToolTipBase / ToolTipText 也固定成白底深字，
+    # 保证「打开录音文件夹」那条路径提示不会再糊成黑块（只改这两个角色，不影响其它控件）。
+    _tip_pal = app.palette()
+    _tip_pal.setColor(QPalette.ToolTipBase, QColor("#FFFFFF"))
+    _tip_pal.setColor(QPalette.ToolTipText, QColor("#22333F"))
+    app.setPalette(_tip_pal)
+    QToolTip.setPalette(_tip_pal)   # QTipLabel 用 QToolTip 自己的静态调色板，单独设
+    # ❗兜底之上再加接管：平台 tooltip 在深色模式仍可能画黑底，直接换成自绘白卡
+    _tip_filter = _ShallowTooltipFilter(app)
+    app.installEventFilter(_tip_filter)
+    app._tip_filter = _tip_filter  # 挂住引用，防被 GC 回收
+    # 输入框原生右键菜单（黑底英文 Undo/Redo/...）→ 中文 + 浅色卡片
+    _cn_menu_filter = _ChineseContextMenuFilter(app)
+    app.installEventFilter(_cn_menu_filter)
+    app._cn_menu_filter = _cn_menu_filter   # 挂住引用，防被 GC 回收
+    # 禁用按钮 hover → 「禁止」光标（禁用控件自己收不到事件，守卫装在 app 上按坐标判断）
+    _cursor_guard = _DisabledCursorGuard(app)
+    # 首次启动：缺组件就先下载（必须在 MainWindow 之前 —— 缺 mpv 时练习页创建会失败）
+    _ready, _deferred = ensure_components_at_startup()
+    if not _ready:
+        _still_info = "可重新运行程序重试下载，或手动下载后放到「模型检查」里显示的目录。"
+        if _MPV_LOAD_ERROR and _MPV_LOAD_ERROR.get("kind") == "load":
+            _still_info += "\n" + _mpv_dialog_message()
+        FluentMessageDialog(
+            None, "无法启动",
+            "必需的组件（mpv 播放组件 / Vosk 语音模型 / BGE 语义模型）仍未安装，程序无法启动。",
+            informative=_still_info,
+            icon=D_ICON_WARN,
+            buttons=(("退出", "primary", "quit"),)).exec_()
+        sys.exit(1)
+    _boot_tick("正在打开主界面…")
+    try:
+        window = MainWindow()
+    except RuntimeError as _e:
+        print(f"[MODEL] 主窗口创建失败: {_e}")
+        # ❗mpv 加载失败要讲真实原因 + Windows 错误码，不再是「找不到 libmpv」
+        _mpv_failed = _MPV_LOAD_ERROR is not None
+        FluentMessageDialog(
+            None,
+            "播放组件加载失败" if _mpv_failed else "组件未就绪",
+            _mpv_dialog_message() if _mpv_failed else "必需的组件未就绪，程序无法启动。",
+            informative=(_mpv_failure_text(include_head=False) if _mpv_failed else str(_e)),
+            icon=D_ICON_WARN,
+            min_width=520 if _mpv_failed else 440,
+            buttons=(("退出", "primary", "quit"),)).exec_()
+        sys.exit(1)
+    # 主窗口已出现，收掉启动画面
+    if _BOOT_SPLASH is not None:
+        try:
+            _BOOT_SPLASH.finish(window)
+            _BOOT_SPLASH = None
+        except Exception:
+            pass
     # 所有页面都建好之后再统一挂缓动滚动（QScrollArea 在构造期就存在，这里是唯一时机）
     _install_smooth_scroll()
+
+    # ── 文件关联：双击 .solo / .zip 启动时弹卡选「编辑 / 练习 / 模考」 ──
+    # 注册表由安装包写入（HKCU\Software\Classes\.solo → SoloTalk.Package），
+    # 命令形如 "<exe>" "%1"，这里只需吃 sys.argv 里的第一个包路径。
+    # 用 QTimer 延到窗口 show 之后再弹，避免构造期切页 / 弹窗抢焦点。
+    _cli_pkg = None
+    for _a in sys.argv[1:]:
+        if _a.lower().endswith((".solo", ".zip")):
+            _cli_pkg = os.path.abspath(_a)
+            break
+
+    def _open_cli_package():
+        # 与拖入题目包共用同一条链路（四选一卡片 → 练习 / 模考 / 专项 / 编辑）
+        window.open_package_from_path(_cli_pkg)
+
+    if _cli_pkg:
+        QTimer.singleShot(260, _open_cli_package)
+
+    # 「模型就绪」条：已嵌在历史记录页标题行右侧（floating=False），这里只把引用取出来
+    # 交给后台下载任务刷新进度 —— 它不会在其他页面出现，所以主页/练习页看不到它。
+    _mst_chip = getattr(getattr(window, "history_page", None), "model_chip", None)
+    # 进软件后再补的组件（目前是 BGE）：后台静默下载 + 右下角小提示，不打断做题
+    # ❗11-14 提速：延后 3s 再开始，错开启动时的磁盘 IO 高峰，避免刚进界面就卡。
+    #   用列表持有 task 对象，防止被 GC 回收导致下载中断。
+    _bg_holder = []
+    if _deferred:
+        def _start_bg_download():
+            try:
+                _bg_holder.append(
+                    _BackgroundComponentTask(_deferred, window, chip=_mst_chip))
+            except Exception as _e:
+                print(f"[MODEL] 后台补下任务启动失败：{_e}")
+        QTimer.singleShot(3000, _start_bg_download)
     sys.exit(app.exec_())
